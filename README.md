@@ -2,7 +2,7 @@
 
 # Colab Extras
 
-Export notebooks as PDF, offline HTML or Markdown and manage files in Google Colab. Inspect folders, create and download ZIPs, extract archives, and bulk-delete selected files and folders from the Files sidebar.
+Export a notebook from **File → Download** as a searchable PDF, offline HTML with expandable code, or Markdown with its figures. In the Files sidebar, drag selected files and folders together into a destination folder, download them as one ZIP, inspect folder sizes, extract archives, or delete a selection.
 
 **Version 0.15.0 · Chrome 120+ · Independent extension, not affiliated with Google.**
 
