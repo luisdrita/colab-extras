@@ -2,6 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const completion=fs.readFileSync(require('node:path').join(__dirname,'../src/completion.js'),'utf8');
+const polling=fs.readFileSync(require('node:path').join(__dirname,'../src/archive-status.js'),'utf8');
 const vm=require('node:vm');
 const core=require('../src/core.cjs');
 const source=fs.readFileSync(require('node:path').join(__dirname,'../src/selection.js'),'utf8');
@@ -48,7 +49,7 @@ async function run(options={}){
     cleanup:async()=>events.push({cleaned:true}),filePath:view=>view.path,
     document:{querySelectorAll:()=>options.visible||[],querySelector:q=>q!=='colab-file-browser'?null:({currentTree:{refresh:async()=>events.push({refreshed:true})}})}};
   vm.createContext(sandbox);
-  vm.runInContext(completion+'\n'+source.slice(source.indexOf('function forgetDeletedSelection'),source.indexOf('function setSelection'))+source.slice(source.indexOf('function batchRoot'),source.lastIndexOf('refreshSelection();')),sandbox);
+  vm.runInContext(polling+'\n'+completion+'\n'+source.slice(source.indexOf('function forgetDeletedSelection'),source.indexOf('function setSelection'))+source.slice(source.indexOf('function batchRoot'),source.lastIndexOf('refreshSelection();')),sandbox);
   if(options.changedRuntime)ctx.kernel.runtime={};
   await sandbox.runBulkDelete(options.explicit?targets:null);
   return {events,selectionState,jobs:sandbox.jobs};

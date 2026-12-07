@@ -10,6 +10,7 @@ function showDetailsDialog(job){
     element.append(...children);return element;
   };
   const style=node('style');style.textContent=`
+    ${cancelIconStyle}
     :host{all:initial}*{box-sizing:border-box}
     dialog{--surface:var(--colab-primary-surface-color,#fff);--text:var(--colab-primary-text-color,#1f1f1f);--secondary:var(--colab-secondary-text-color,#444746);--divider:var(--colab-divider-color,#dadce0);--accent:var(--colab-primary-color,#0b57d0);--hover:var(--colab-highlighted-surface-color,#1f1f1f0a);width:560px;max-width:calc(100vw - 32px);max-height:calc(100dvh - 48px);margin:auto;padding:0;border:0;border-radius:4px;background:var(--surface);color:var(--text);font:14px/1.5 var(--colab-chrome-font-family,'Google Sans Text','Google Sans',Roboto,Arial,sans-serif);box-shadow:0 11px 15px -7px #0003,0 24px 38px 3px #0002,0 9px 46px 8px #0002;overflow:hidden}
     dialog[open]{display:flex;flex-direction:column}dialog::backdrop{background:#0006}
@@ -26,7 +27,7 @@ function showDetailsDialog(job){
   const metric=(label,id)=>node('div',{},node('dt',{},label),node('dd',{id}));
   const sizeMetric=node('div',{},node('dt',{},'Total file size'),node('dd',{},node('span',{id:'size'}),node('span',{id:'exact'})));
   const dialog=node('dialog',{'aria-labelledby':'title','aria-describedby':'folder-path'},
-    node('header',{},node('h2',{id:'title'},'Folder details'),node('button',{id:'close','aria-label':'Close folder details'},'×')),
+    node('header',{},node('h2',{id:'title'},'Folder details'),node('button',{id:'close','aria-label':'Cancel folder scan'},createCancelIcon())),
     node('div',{class:'content'},node('p',{class:'path',id:'folder-path'}),node('div',{class:'status-row'},node('span',{id:'scan-progress'}),node('p',{class:'status',id:'status',role:'status','aria-live':'polite',hidden:''},'Scanning folder…')),
     node('div',{id:'result',hidden:''},node('div',{id:'warning',class:'warning',hidden:''}),
       node('dl',{},sizeMetric,metric('Files','files'),metric('Subfolders','folders')),
@@ -34,13 +35,13 @@ function showDetailsDialog(job){
       node('table',{id:'largest'},node('thead',{},node('tr',{},node('th',{scope:'col'},'File · relative path'),node('th',{scope:'col'},'Size'))),node('tbody')))),node('footer',{},node('button',{id:'done'},'Cancel scan')));
   shadow.append(style,dialog);
   const get=id=>shadow.getElementById(id);
-  const progress=createProgress('Scanning folder…');get('scan-progress').append(progress.element);
+  const progress=createProgress('Scanning folder…',()=>view.close());get('scan-progress').append(progress.element);
   get('folder-path').textContent=job.path;
   const previous=job.view?.querySelector('.menu-button')||document.activeElement;
   const view={closed:false,settled:false,close(){
     if(view.closed)return;
     view.closed=true;
-    if(!view.settled&&!job.finalizing){job.cancelled=true;setStatus(job,'Cancelling scan…');}
+    if(!view.settled&&!job.finalizing){cancelJob(job.path,job);}
     dialog.close();host.remove();
     if(detailsDialog===view)detailsDialog=null;
     if(previous?.isConnected)previous.focus?.();
@@ -48,6 +49,11 @@ function showDetailsDialog(job){
     if(view.closed)return;
     get('status').textContent=`Scanning… ${result.files.toLocaleString()} files · ${result.folders.toLocaleString()} subfolders found`;
     progress.update(get('status').textContent);
+  },finishing(){
+    if(view.closed)return;
+    progress.update('Finishing…',null,false);
+    get('close').textContent='×';get('close').setAttribute('aria-label','Close folder details');
+    get('done').textContent='Close';
   },error(message){
     view.settled=true;if(view.closed)return;
     get('scan-progress').hidden=true;progress.element.remove();
@@ -96,18 +102,7 @@ async function runDetails(target){
     if(job.cancelled){job.settled=true;return;}
     job.terminal.send(`python3 ${quote(job.dir+'/folder_details.py')} ${quote(path)} ${quote(job.dir)}\n`);
     job.started=true;
-    let misses=0,cancelSent=false;
-    while(true){
-      await sleep(500);
-      if(job.cancelled&&!cancelSent){await put(ctx,job.dir+'/cancel','cancel');cancelSent=true;}
-      let response;
-      try{response=await request(ctx,'/files/'+encodePath(job.dir+'/status.json')+'?t='+Date.now());}
-      catch(error){
-        if(error.status===404&&++misses<30)continue;
-        if(error.status===404)throw new Error('The scan did not start. This runtime needs Python 3.8 or later.');
-        throw error;
-      }
-      const result=await response.json();
+    for await(const result of archiveJobStatuses(job)){
       if(result.state==='cancelled'){job.cancelled=true;job.settled=true;break;}
       if(result.state==='error'){job.settled=true;throw new Error(result.error||'Folder scan failed.');}
       validateDetails(result,path);
@@ -121,6 +116,7 @@ async function runDetails(target){
   }catch(error){
     failure=error.message||'The connection to Colab was lost.';
   }finally{
+    view.finishing();
     const warning=await finishRuntimeWork(job);
     const detail=failure||(job.cancelled?'Scan cancelled.':job.path);
     finishStatus(job,failure?'Details failed':job.cancelled?'Scan cancelled':'Details ready',detail,Boolean(failure),warning);

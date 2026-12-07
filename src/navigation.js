@@ -14,7 +14,7 @@ function syncContentShortcut(){
   const location=contentNavigation();
   // Discard callbacks belonging to a replaced tree/runtime or a newer navigation.
   if(contentShortcut&&(!sameContentNavigation(contentShortcut,location)||
-      (contentShortcut.busy&&location.path!=='content'))){
+      (contentShortcut.busy&&location.path!==(contentShortcut.cancelled?contentShortcut.previous.replace(/^\/+|\/+$/g,''):'content')))){
     contentShortcut.element.remove();contentShortcut=null;
   }
   const inContent=location&&(location.path==='content'||location.path.startsWith('content/'));
@@ -42,18 +42,34 @@ function syncContentShortcut(){
 async function returnToContent(shortcut){
   if(contentShortcut!==shortcut||shortcut.busy||!sameContentNavigation(shortcut,contentNavigation()))return;
   const previous=shortcut.files.rootPath;
+  shortcut.previous=previous;shortcut.cancelled=false;
   shortcut.busy=true;shortcut.button.disabled=true;shortcut.button.setAttribute('aria-busy','true');
   shortcut.label.textContent='Opening /content…';shortcut.error.hidden=true;shortcut.error.textContent='';
+  const ring=createProgress('Opening /content…',()=>{
+    if(contentShortcut!==shortcut||!sameContentNavigation(shortcut,contentNavigation())||
+        shortcut.files.rootPath!=='content'||shortcut.cancelled)return;
+    shortcut.cancelled=true;shortcut.files.rootPath=previous;
+    shortcut.label.textContent='Restoring folder…';ring.update('Restoring folder…',null,false);
+  });
+  shortcut.element.insertBefore(ring.element,shortcut.error);
   clearSelection();selected=null;
   // Match Colab's native parent-row navigation, including its awaitable refresh.
   shortcut.files.rootPath='content';
-  try{await shortcut.tree.refresh();}
+  try{
+    try{await shortcut.tree.refresh();}
+    catch(error){if(!shortcut.cancelled)throw error;}
+    // Reconcile the original location after the native refresh settles.
+    if(shortcut.cancelled&&contentShortcut===shortcut&&sameContentNavigation(shortcut,contentNavigation())&&shortcut.files.rootPath===previous){
+      await shortcut.tree.refresh();
+    }
+  }
   catch(error){
-    if(contentShortcut===shortcut&&sameContentNavigation(shortcut,contentNavigation())&&shortcut.files.rootPath==='content'){
+    if(contentShortcut===shortcut&&sameContentNavigation(shortcut,contentNavigation())&&shortcut.files.rootPath===(shortcut.cancelled?previous:'content')){
       shortcut.files.rootPath=previous;
-      shortcut.error.textContent='Could not open /content: '+(error?.message||'Refresh Files and try again.');shortcut.error.hidden=false;
+      shortcut.error.textContent=(shortcut.cancelled?'Could not refresh the original folder: ':'Could not open /content: ')+(error?.message||'Refresh Files and try again.');shortcut.error.hidden=false;
     }
   }finally{
+    ring.element.remove();
     if(contentShortcut===shortcut){
       shortcut.busy=false;shortcut.button.disabled=false;shortcut.button.removeAttribute('aria-busy');
       shortcut.label.textContent='Back to /content';syncContentShortcut();

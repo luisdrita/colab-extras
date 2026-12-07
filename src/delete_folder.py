@@ -140,7 +140,11 @@ def deletion_plan(items, root=Path('/content')):
             if not any(str(parent) in directories for parent in Path(path).parents)]
 
 
-def remove_selected(items, root=Path('/content'), report=lambda **data: None):
+class DeleteCancelled(Exception):
+    pass
+
+
+def remove_selected(items, root=Path('/content'), report=lambda **data: None, check_cancelled=lambda: None):
     plan = deletion_plan(items, root)
     results = []
     def progress(**data):
@@ -152,8 +156,14 @@ def remove_selected(items, root=Path('/content'), report=lambda **data: None):
             last.update(data)
             progress(**data)
         try:
+            check_cancelled()
             remove_item(item['path'], item['isDirectory'], root, item_report)
             results.append(dict(path=item['path'], deleted=True))
+        except DeleteCancelled as error:
+            if last.get('partial'):
+                results.append(dict(path=item['path'], deleted=False, error=str(error), partial=True))
+            report(state='cancelled', total=len(plan), completed=len(results), results=results)
+            return results
         except Exception as error:
             results.append(dict(path=item['path'], deleted=False, error=str(error),
                                 partial=bool(last.get('partial', False))))
@@ -167,13 +177,28 @@ def main():
     batch = len(sys.argv) > 1 and sys.argv[1] == '--batch'
     source, job = sys.argv[2:] if batch else sys.argv[1:]
     job = Path(job).absolute()
+    state = None
     def report(**data):
+        nonlocal state
+        state = data['state']
         temporary = job / 'status.tmp'
         temporary.write_text(json.dumps(data), encoding='utf-8')
         os.replace(temporary, job / 'status.json')
+    def check_cancelled():
+        if (job / 'cancel').exists():
+            raise DeleteCancelled('Deletion stopped. Previously removed contents cannot be restored.')
+
+    # The worker is a dedicated process. Keep shutil's fd-safe rmtree and check
+    # its individual filesystem operations, including inside one large folder.
+    def before_delete(event, args):
+        if event in ('os.scandir', 'os.remove', 'os.rmdir'):
+            check_cancelled()
+    sys.addaudithook(before_delete)
     try:
         if batch:
-            results = remove_selected(json.loads(Path(source).read_text(encoding='utf-8')), report=report)
+            results = remove_selected(json.loads(Path(source).read_text(encoding='utf-8')), report=report, check_cancelled=check_cancelled)
+            if state == 'cancelled':
+                return 130
             return 0 if all(item['deleted'] for item in results) else 1
         remove_folder(source, report=report)
     except Exception as error:

@@ -44,7 +44,7 @@ const kernel={runtime:state.runtime,runtimeProxy:{createSocket:path=>({
  if(path==='/api/terminals'&&opts.method==='POST')return scenario()==='blocked'?response({},403):response({name:'test-session'});
  if(opts.method==='DELETE'){log('Removed '+path);return response({});}
  if(opts.method==='PUT'){if(path.endsWith('/cancel'))state.cancelled=true;if(path.endsWith('/args.json'))fileActionArgs.set('/'+decodeURIComponent(path.slice('/api/contents/'.length)),JSON.parse(JSON.parse(opts.body).content));return response({});}
- if(path.startsWith('/api/contents/'))return response({type:/\.(zip|tar|gz|tgz)\?/.test(path)?'file':'directory'});
+ if(path.startsWith('/api/contents/'))return response({type:/\.(zip|tar|gz|tgz)\?/i.test(path)?'file':'directory'});
  if(path.startsWith('/files/')){
    state.ticks++;
    if(state.job.kind==='extract'){
@@ -69,6 +69,7 @@ const kernel={runtime:state.runtime,runtimeProxy:{createSocket:path=>({
    }
    if(state.job.kind==='delete'&&state.job.path.endsWith('/args.json')){
      const plan=fileActionArgs.get(state.job.path);
+     if(state.cancelled)return response({state:'cancelled',total:plan.length,completed:0,results:[]});
      const results=plan.map((item,index)=>scenario()==='delete-error'||(scenario()==='bulk-partial'&&index===0)||(scenario()==='bulk-last-fails'&&index===plan.length-1)
        ?{path:item.path,deleted:false,error:'Permission denied fixture',partial:true}:{path:item.path,deleted:true});
      if(scenario()==='bulk-disconnect'&&state.ticks>1)return response({error:'Connection lost'},503);
@@ -137,6 +138,9 @@ function wireFolder(view){
  const row=document.createElement('div');row.className='file-title-row';row.append(...view.childNodes);view.append(row);
  for(const span of row.querySelectorAll('span'))span.classList.add('file-tree-name');
  view.file={path:view.dataset.path.replace(/^\//,''),name:view.dataset.path.split('/').pop(),isDirectory:!view.dataset.file};
+ if(!view.file.isDirectory&&!row.querySelector(':scope > div.file-icon.colab-icon')){
+  const slot=document.createElement('div');slot.className='file-icon colab-icon';slot.style.marginLeft='0px';row.prepend(slot);
+ }
  if(view.file.isDirectory){
   const arrow=document.createElement('span');arrow.className='directory-icon';arrow.textContent='▸';row.prepend(arrow);
   view.classList.add('collapsed');view.childViews=[];

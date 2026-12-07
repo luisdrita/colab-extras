@@ -1,7 +1,7 @@
 // File tools operate only when requested from the sidebar.
 if (document.querySelector('meta[name="colab-folder-zip-version"]')) return;
 const marker=document.createElement('meta');
-marker.name='colab-folder-zip-version';marker.content='0.11.3';document.head.append(marker);
+marker.name='colab-folder-zip-version';marker.content='0.15.0';document.head.append(marker);
 const jobs=new Map();
 let selected=null;
 function context(){
@@ -20,9 +20,10 @@ function folderPath(view){
   return file?.isDirectory ? filePath(view) : null;
 }
 function setStatus(job,label,detail=label,error=false,progress=null){
+  if(job.cancelled&&!job.finalizing&&!job.finished&&!error){label='Cancelling…';detail=label;progress=null;}
   job.status={label,detail,error,progress};
-  if(job.zipRows){
-    for(const row of job.zipRows.values()){
+  if(job.groupRows){
+    for(const row of job.groupRows.values()){
       if(job.ctx.runtime!==job.ctx.kernel.runtime){row.badge?.remove();continue;}
       row.finished=job.finished;
       setRowStatus(row,label,detail,error,progress);
@@ -63,8 +64,8 @@ function setRowStatus(job,label,detail,error,progress){
   // Error details remain visible so failures cannot look like success.
   text.hidden=!error;
   if(busy){
-    if(!badge.cfzProgress){badge.cfzProgress=createProgress(label);badge.prepend(badge.cfzProgress.element);}
-    badge.cfzProgress.update(label,progress);
+    if(!badge.cfzProgress||badge.dataset.cfzJob!==owner.id){badge.cfzProgress?.element.remove();badge.cfzProgress=createProgress(label,()=>cancelJob(owner.path,owner));badge.prepend(badge.cfzProgress.element);}
+    badge.cfzProgress.update(label,progress,!owner.finalizing&&!owner.cancelled);
   }else if(badge.cfzProgress){badge.cfzProgress.element.remove();badge.cfzProgress=null;}
   badge.dataset.cfzJob=job.id;
   job.badge=badge;
@@ -99,7 +100,7 @@ async function run(target,download,selection=null){
   }catch(error){setStatus(target,'ZIP failed',error.message,true);return;}
   const id=crypto.randomUUID();
   const job={kind:'zip',path,ctx,view:target.view,id,dir:'/content/.colab-folder-zip-'+id,cancelled:false,terminal:null};
-  if(plan)job.zipRows=new Map(plan.map(item=>[item.path,{path:item.path,id,batch:job}]));
+  if(plan)job.groupRows=new Map(plan.map(item=>[item.path,{path:item.path,id,batch:job}]));
   if(download)job.downloadPermission=downloadPermission();
   let outcome;
   jobs.set(path,job);setStatus(job,'Zipping…');addMenuItems();
@@ -145,14 +146,19 @@ async function run(target,download,selection=null){
   }
 }
 function jobForPath(path){
-  return jobs.get(path)||[...jobs.values()].find(job=>job.zipRows?.has(path));
+  return jobs.get(path)||[...jobs.values()].find(job=>job.groupRows?.has(path)||job.rows?.has(path));
 }
-function cancelJob(path){
+function cancelJob(path,expected){
   const job=jobForPath(path);
   // Cleanup keeps the operation lock, but a completed result must not
   // accept a stale Cancel click or replace its final status.
-  if(!job||job.finished||job.finalizing)return;
-  job.cancelled=true;setStatus(job,'Cancelling…');
+  if(!job||(expected&&expected!==job)||job.finished||job.finalizing||job.cancelled)return;
+  job.cancelled=true;
+  job.transfer?.abort();
+  if(job.kind!=='move'&&job.started&&!job.settled)void sendJobCancellation(job);
+  if(job.rows){job.phase='Cancelling…';updateBatchStatuses(job);}
+  else setStatus(job,'Cancelling…');
+  syncProgressFallback(job);
 }
 async function runDelete(target){
   await runBulkDelete([{path:target.path,isDirectory:true}]);
@@ -191,8 +197,11 @@ function addMenuItems(updateSelection=true){
       ? [['bulk-download',`Download selected as ZIP (${selectionState.items.size})`],...(nativeDelete?[]:[['bulk-delete',`Delete selected items (${selectionState.items.size})`]])]
       : selected.isDirectory
       ? [['details','Folder details'],['zip','ZIP only'],['download','ZIP and download'],...(nativeDelete?[]:[['delete','Delete folder and contents']])]
-      : [...(isExtractable(selected.path)?[['extract','Extract here']]:[]),...(running==='extract'?[['cancel','Cancel extraction']]:[])];
-    if(running==='zip')actions.push(['cancel','Cancel ZIP']);
+      : isExtractable(selected.path)?[['extract','Extract here']]:[];
+    if(running&&!currentJob.cancelled){
+      const labels={move:'Cancel move',zip:'Cancel ZIP',extract:'Cancel extraction',details:'Cancel scan','bulk-delete':'Cancel deletion'};
+      actions.push(['cancel',labels[running]]);
+    }
     for(const old of menu.querySelectorAll('[data-cfz-action]'))if(!actions.some(([action])=>action===old.dataset.cfzAction))old.remove();
     for(const [action,label] of actions){
       let button=menu.querySelector(`[data-cfz-action="${action}"]`);
@@ -239,6 +248,13 @@ function addMenuItems(updateSelection=true){
       button.setAttribute('aria-disabled',String(disabled));button.classList.toggle('goog-menuitem-disabled',disabled);
     }
     syncBulkMenuActions(menu,bulk);
+    // Colab positions its menu before our extra items are added.
+    const available=Math.floor(window.innerHeight-Math.max(0,menu.getBoundingClientRect().top)-4);
+    if(available>0&&(menu.scrollHeight>available||menu.dataset.cfzScrollable!==undefined)){
+      menu.dataset.cfzScrollable='';
+      menu.style.maxHeight=available+'px';
+      menu.style.overflowY='auto';
+    }
   }
 }
 const observer=new MutationObserver(records=>{
@@ -249,7 +265,7 @@ const observer=new MutationObserver(records=>{
   // waiting for a backend request that is not producing progress callbacks.
   for(const job of jobs.values()){
     if(job.rows){if(filesChanged)updateBatchStatuses(job);}
-    else if(job.zipRows){
+    else if(job.groupRows){
       if(filesChanged&&!job.finished&&job.status){
         const {label,detail,error,progress}=job.status;setStatus(job,label,detail,error,progress);
       }

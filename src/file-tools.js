@@ -65,8 +65,12 @@ async function downloadArchive(job){
   });
 }
 async function managedDownload(job){
-  const response=await request(job.ctx,'/files/'+encodePath(job.result.archive));
-  const blob=await response.blob();
+  job.transfer=new AbortController();
+  let blob;
+  try{
+    const response=await request(job.ctx,'/files/'+encodePath(job.result.archive),'GET',undefined,job.transfer.signal);
+    blob=await response.blob();
+  }finally{job.transfer=null;}
   if(job.cancelled)throw new Error('Cancelled.');
   const url=URL.createObjectURL(blob);
   try{

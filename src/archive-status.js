@@ -1,25 +1,28 @@
 class ArchiveStatusUnavailable extends Error {}
 
-// ZIP and extraction workers publish status.json atomically in their own job directory.
+// Each worker polls its own cancellation marker and publishes status atomically.
+function sendJobCancellation(job) {
+  if(job.cancelDelivered||job.settled)return;
+  if(!job.cancelWrite){
+    job.cancelWrite=put(job.ctx,job.dir+'/cancel','cancel').then(()=>{
+      job.cancelDelivered=true;
+    }).catch(()=>{
+      // A timeout is ambiguous. Retry the same idempotent marker on the next poll.
+    }).finally(()=>{job.cancelWrite=null;});
+  }
+  return job.cancelWrite;
+}
+
 async function* archiveJobStatuses(job) {
   const ctx = job.ctx;
   const url = '/files/' + encodePath(job.dir + '/status.json');
   let receivedStatus = false;
   let startupMisses = 0;
   let consecutiveReadErrors = 0;
-  let cancelRequested = false;
 
   while (true) {
     await sleep(750);
-    if (job.cancelled && !cancelRequested) {
-      cancelRequested = true;
-      try {
-        await put(ctx, job.dir + '/cancel', 'cancel');
-      } catch {
-        // The marker may have arrived, or the worker may already have finished.
-        setStatus(job, 'Checking cancellation…', 'Waiting for the worker to confirm its outcome.');
-      }
-    }
+    if (job.cancelled) await sendJobCancellation(job);
 
     let result;
     try {

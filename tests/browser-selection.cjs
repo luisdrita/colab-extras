@@ -214,6 +214,21 @@ const fs=require('node:fs');
    assert.equal(await view('/content/results').count(),0);
    console.log(`PASS ${platform}: recursive deletion remains available when the native menu entry is absent`);
 
+   await load('delete-slow');await pair();
+   const deleteKey=platform==='MacIntel'?'Meta+Backspace':'Delete';
+   await row('/content/other-folder').press(deleteKey);
+   await page.waitForFunction(()=>state.job&&fileActionArgs.get(state.job.path));
+   assert.deepEqual(await page.evaluate(()=>fileActionArgs.get(state.job.path)),[{path:'/content/other-folder',isDirectory:true}]);
+   await page.locator('#scenario').selectOption('normal');await done();
+   assert.equal(await view('/content/results').count(),1);assert.equal(await view('/content/notes.txt').count(),1);
+   await load();await pair();await row('/content').press(deleteKey);
+   assert.deepEqual(await chosen(),[]);assert.equal(await page.evaluate(()=>state.job),null);
+   await load();await pair();await row('/content/other-folder').focus();
+   await page.evaluate(()=>window.addEventListener('keydown',()=>{kernel.runtime={};},{capture:true,once:true}));
+   await page.keyboard.press(deleteKey);
+   assert.deepEqual(await chosen(),[]);assert.equal(await page.evaluate(()=>state.job),null);
+   console.log(`PASS ${platform}: keyboard deletion respects focus, protected roots and runtime changes`);
+
    await load('delete-slow');await pair();await row('/content/notes.txt').press(platform==='MacIntel'?'Meta+Backspace':'Delete');
    await progress('/content/notes.txt').waitFor();await page.keyboard.press('Delete');await page.keyboard.press('Delete');
    await page.waitForFunction(()=>document.getElementById('events').textContent.includes('Started delete'));

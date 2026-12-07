@@ -6,7 +6,7 @@ const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../src/file-tools.js'),'utf8');
 function setup(saved='{}'){
   const stored=[],calls=[];
-  const sandbox={jobs:new Map(),localStorage:{getItem:()=>saved,setItem:(k,v)=>stored.push([k,JSON.parse(v)])},
+  const sandbox={AbortController,jobs:new Map(),localStorage:{getItem:()=>saved,setItem:(k,v)=>stored.push([k,JSON.parse(v)])},
     window:{addEventListener:()=>{}},location:{origin:'https://colab.research.google.com'}};
   vm.createContext(sandbox);vm.runInContext(source,sandbox);
   return {sandbox,stored,calls};
@@ -135,4 +135,18 @@ test('managed download waits for a terminal Chrome state and handles cancellatio
     assert.equal(calls.filter(c=>c==='download').length,1);
     assert.equal(calls.filter(c=>c==='cancelJobDownload').length,mode==='cancel'?1:0);
   }
+});
+
+test('cancelling a managed transfer aborts the ZIP body before Chrome receives it',async()=>{
+  const {sandbox}=setup();
+  let reading,dispatches=0;
+  const started=new Promise(resolve=>{reading=resolve;});
+  Object.assign(sandbox,{encodePath:path=>path.slice(1),bridgeDownload:async()=>{dispatches++;},
+    request:async(ctx,url,method,body,signal)=>({blob:()=>new Promise((resolve,reject)=>{
+      signal.addEventListener('abort',()=>reject(signal.reason),{once:true});reading();
+    })})});
+  const job={ctx:{},result:{archive:'/content/large.zip'}};
+  const transfer=sandbox.managedDownload(job);
+  await started;job.cancelled=true;job.transfer.abort();
+  await assert.rejects(transfer,{name:'AbortError'});assert.equal(dispatches,0);
 });

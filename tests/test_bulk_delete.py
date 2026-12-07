@@ -36,6 +36,17 @@ class BulkDeleteTests(unittest.TestCase):
     def remove(self, items):
         return delete.remove_selected(items, self.root, lambda **data: self.reports.append(data))
 
+    def test_cancelled_batch_preserves_queued_items_and_reports_completed_paths(self):
+        def stop_after_first():
+            if not self.file.exists():
+                raise delete.DeleteCancelled('Stopped')
+        results = delete.remove_selected([self.item(self.file), self.item(self.folder, True), self.item(self.keep)],
+            self.root, lambda **data: self.reports.append(data), stop_after_first)
+        self.assertEqual(results, [dict(path=str(self.file), deleted=True)])
+        self.assertEqual(self.reports[-1]['state'], 'cancelled')
+        self.assertTrue((self.folder/'nested/data.txt').exists())
+        self.assertTrue(self.keep.exists())
+
     def test_mixed_files_and_recursive_folders_preserve_unselected_sibling(self):
         before = Path.cwd()
         result = self.remove([self.item(self.folder, True), self.item(self.file)])
@@ -239,6 +250,43 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertTrue(all(not item['deleted'] for item in result))
         self.assertTrue(self.file.exists())
         self.assertTrue(self.folder.exists())
+
+    def test_cancel_marker_interrupts_rmtree_and_preserves_next_target(self):
+        job = self.root/'job'
+        job.mkdir()
+        for name in ('a', 'b', 'c'):
+            (self.folder/name).touch()
+        plan = job/'args.json'
+        plan.write_text(json.dumps([self.item(self.folder, True), self.item(self.keep)]))
+        # Run the production CLI in an isolated process. Add the marker exactly
+        # before the second unlink, while shutil is still inside the first tree.
+        runner = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import delete_folder as worker
+job = Path(sys.argv[-1])
+original = worker.remove_selected
+worker.remove_selected = lambda items, **kw: original(items, root=job.parent, **kw)
+count = 0
+def mark(event, args):
+    global count
+    if event == 'os.remove':
+        count += 1
+        if count == 2:
+            (job/'cancel').touch()
+sys.addaudithook(mark)
+worker.main()
+"""
+        subprocess.run([sys.executable, '-c', runner, str(SCRIPT.parent), '--batch', str(plan), str(job)],
+                       check=True, timeout=10)
+        status = json.loads((job/'status.json').read_text())
+        self.assertEqual(status['state'], 'cancelled')
+        self.assertEqual(len(status['results']), 1)
+        self.assertTrue(status['results'][0]['partial'])
+        self.assertTrue(self.folder.is_dir())
+        self.assertEqual(sum(p.is_file() for p in self.folder.rglob('*')), 3)
+        self.assertEqual(self.keep.read_text(), 'unselected')
 
     def test_cli_batch_writes_error_for_invalid_request(self):
         job = self.root / 'job'

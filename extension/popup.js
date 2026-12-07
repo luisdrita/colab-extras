@@ -4,6 +4,17 @@ async function message(args){
   if(response.error)throw new Error(response.error);
   return response.result;
 }
+let managedIds;
+let watchingDownloads=false;
+function refreshDownloads(){
+  refresh().catch(error=>{status.textContent=error.message;});
+}
+chrome.storage.onChanged.addListener((changes,area)=>{
+  if(area==='local'&&changes.downloads){
+    managedIds=new Set((changes.downloads.newValue||[]).map(record=>record.id));
+    refreshDownloads();
+  }
+});
 async function refresh(){
   const {granted}=await message({action:'permission'});
   document.querySelector('#enable-downloads').hidden=granted;
@@ -12,7 +23,17 @@ async function refresh(){
     status.textContent='ZIP and download is ready. Optional tracking is off.';
     return;
   }
+  if(!watchingDownloads){
+    chrome.downloads.onChanged.addListener(change=>{
+      if((change.state||change.exists)&&(!managedIds||managedIds.has(change.id)))refreshDownloads();
+    });
+    chrome.downloads.onErased.addListener(id=>{
+      if(!managedIds||managedIds.has(id))refreshDownloads();
+    });
+    watchingDownloads=true;
+  }
   const result=await message({action:'list'});
+  managedIds=new Set(result.downloads.map(item=>item.id));
   list.replaceChildren();
   status.textContent=result.downloads.length?'Downloads created by Colab Extras.':'Tracking is active. Click ZIP and download in Colab to download a folder.';
   for(const item of result.downloads){
@@ -38,7 +59,7 @@ document.querySelector('#enable-downloads').addEventListener('click',async()=>{
     await refresh();
   }catch(error){status.textContent=error.message;}
 });
-refresh().catch(error=>status.textContent=error.message);
+refreshDownloads();
 
 const preferencesStatus=document.querySelector('#preferences-status');
 async function preferences(args){

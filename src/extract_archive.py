@@ -120,6 +120,9 @@ def check_destination(root_fd, parts, is_dir):
     except FileNotFoundError:
         pass
 
+def archive_version(info):
+    return ':'.join(str(n) for n in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
 def extract(root_fd, archive_file):
     global files, done
     is_zip = archive_suffix == '.zip'
@@ -164,13 +167,11 @@ def extract(root_fd, archive_file):
             check_cancelled()
             if any(types.get(parts[:i]) is False for i in range(1, len(parts))):
                 raise ValueError('Archive uses a file as a directory: ' + '/'.join(parts))
+        wrapped = bool(entries) and all(parts[0] == folder_name and (is_dir or len(parts) > 1)
+                                        for _, parts, is_dir, _ in entries)
         space = os.fstatvfs(root_fd)
         if total > space.f_bavail * space.f_frsize:
             raise OSError('Not enough free disk space to extract this archive')
-        # Reuse a matching wrapper stored in the archive. With mixed roots,
-        # preserve every path exactly as stored inside the new output directory.
-        wrapped = bool(entries) and all(parts[0] == folder_name and (is_dir or len(parts) > 1)
-                                        for _, parts, is_dir, _ in entries)
         reserve_folder(root_fd)
         entries = [(item, (output_folder.name,) + (parts[1:] if wrapped else parts), is_dir, size)
                    for item, parts, is_dir, size in entries]
@@ -256,8 +257,9 @@ try:
             raise ValueError('Select a regular archive file')
         total = extract(parent, archive_file)
         after = os.fstat(fd)
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        if archive_version(before) != archive_version(after):
             raise RuntimeError('Archive changed during extraction; check the extracted files')
+    check_cancelled()
     transaction.finish()
     report(state='extracted', total=total)
 except BaseException as exc:

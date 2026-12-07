@@ -20,7 +20,7 @@ function harness({granted=true,owner='extension-id'}={}){
   const sandbox={chrome,URL};vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../extension/downloads.js'),'utf8'),sandbox);
   const send=(args,popup=false,tabId=1)=>new Promise(resolve=>callback(args,popup?
-    {url:chrome.runtime.getURL('popup.html')}:{url:'https://colab.research.google.com/drive/test',tab:{id:tabId}},resolve));
+    {url:chrome.runtime.getURL('popup.html')}:{id:chrome.runtime.id,frameId:0,url:'https://colab.research.google.com/drive/test',tab:{id:tabId,windowId:3}},resolve));
   return {send,calls,items};
 }
 const download={action:'download',url:'blob:https://colab.research.google.com/abc',name:'test.zip',operation:'11111111-1111-4111-8111-111111111111'};
