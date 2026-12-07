@@ -1,0 +1,9 @@
+Drag any selected item onto a folder in the Colab Files sidebar to move the whole selection. Use Command-click on Mac or Ctrl-click on Windows and Linux to select files and folders. Colab Extras checks the destination for name conflicts before starting. Cancelling stops the remaining moves.
+
+Also included since 0.11.3:
+
+- Download the notebook as a searchable PDF, self-contained HTML with expandable code cells, or Markdown with images in a ZIP. All three commands are under File → Download and save directly from the notebook tab.
+- Follow export progress with a single loading circle in Files. Hover over the circle to cancel. File actions use the same hover control and keep showing progress through the final sidebar refresh.
+- Keyboard deletion follows the focused file when focus moves outside a selection. Exports preserve section links, SVG attachments and the final line of progress logs.
+
+Refresh open Colab tabs after updating.

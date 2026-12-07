@@ -61,9 +61,9 @@ const quote = text => "'" + text.replaceAll("'", "'\"'\"'") + "'";
 function assertRuntime(ctx) {
   if (ctx.kernel.runtime !== ctx.runtime) throw new Error('The runtime changed. Reconnect and try again.');
 }
-async function request(ctx, path, method = 'GET', body) {
+async function request(ctx, path, method = 'GET', body, signal) {
   assertRuntime(ctx);
-  const opts = {method, headers: new Headers({'Content-Type':'application/json'}), signal: AbortSignal.timeout(30000)};
+  const opts = {method, headers: new Headers({'Content-Type':'application/json'}), signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)};
   if (body !== undefined) opts.body = JSON.stringify(body);
   const response = await ctx.xhr.fetch(path, opts);
   if (!response.ok) {
@@ -154,7 +154,7 @@ function planSelection(items) {
   });
 }
 function validateDeletionStatus(result, plan) {
-  if (!result || !['deleting','complete'].includes(result.state) || result.total !== plan.length ||
+  if (!result || !['deleting','complete','cancelled'].includes(result.state) || result.total !== plan.length ||
       !Array.isArray(result.results) || result.completed !== result.results.length || result.completed > plan.length ||
       (result.state === 'complete' && result.completed !== plan.length) ||
       !result.results.every((item, index) => item?.path === plan[index].path && typeof item.deleted === 'boolean' &&
@@ -165,19 +165,35 @@ function validateDeletionStatus(result, plan) {
 }
 
 const archiveSource = "import errno, json, os, pathlib, signal, stat, sys, time, zipfile\n\nselection = sys.argv[1] == '--selection'\njob = pathlib.Path(sys.argv[2]).absolute()\nstatus = job / 'status.json'\npartial = job / 'archive.partial'\nstarted = time.monotonic()\n\ndef report(**data):\n    data['elapsed'] = round(time.monotonic() - started, 1)\n    tmp = job / 'status.tmp'\n    tmp.write_text(json.dumps(data), encoding='utf-8')\n    os.replace(tmp, status)\n\ndef cancel(*args):\n    raise InterruptedError('Compression cancelled')\n\ndef check_cancelled():\n    if (job / 'cancel').exists():\n        cancel()\n\ndef walk_error(error):\n    raise error\n\ndef selected_sources():\n    root = job.parent\n    items = json.loads((job / 'args.json').read_text(encoding='utf-8'))\n    if not isinstance(items, list) or len(items) < 2:\n        raise ValueError('Select two or more files or folders.')\n    paths = {}\n    for item in items:\n        check_cancelled()\n        value = item['path']\n        path = pathlib.Path(value)\n        parts = path.relative_to(root).parts\n        if (not parts or path.as_posix() != value or '..' in parts or\n                any(part.startswith('.colab-folder-zip-') for part in parts)):\n            raise ValueError('Invalid ZIP selection: ' + value)\n        if parts == ('drive',) or parts == ('drive', 'MyDrive') or (\n                parts[:2] == ('drive', 'Shareddrives') and len(parts) <= 3):\n            raise ValueError('Select items inside the drive.')\n        for parent in path.parents:\n            if parent == root:\n                break\n            if parent.is_symlink():\n                raise ValueError('Cannot archive through a symbolic-link folder: ' + str(parent))\n        is_directory = item['isDirectory']\n        if not isinstance(is_directory, bool) or (path in paths and paths[path] != is_directory):\n            raise ValueError('Invalid file type in ZIP selection: ' + value)\n        paths[path] = is_directory\n    return {path: paths[path] for path in sorted(paths) if paths.keys().isdisjoint(path.parents)}\n\ndef archive_entries(source, is_directory):\n    before = source.lstat()\n    if not stat.S_ISLNK(before.st_mode) and stat.S_ISDIR(before.st_mode) != is_directory:\n        raise ValueError('The selected item changed type: ' + str(source))\n    if not stat.S_ISDIR(before.st_mode):\n        yield source, before\n        return\n    for current, dirs, files in os.walk(source, followlinks=False, onerror=walk_error):\n        check_cancelled()\n        current = pathlib.Path(current)\n        current_stat = current.lstat()\n        if not stat.S_ISDIR(current_stat.st_mode):\n            raise RuntimeError('Folder changed during scanning: ' + str(current))\n        yield current, current_stat\n        dirs[:] = sorted(d for d in dirs if not d.startswith('.colab-folder-zip-'))\n        for name in dirs.copy():\n            path = current / name\n            if path.is_symlink():\n                yield path, path.lstat()\n                dirs.remove(name)\n        for name in sorted(files):\n            check_cancelled()\n            path = current / name\n            yield path, path.lstat()\n\ndef publish_archive(staged, stem):\n    \"\"\"Publish the ZIP without ever replacing an existing path.\"\"\"\n    index = 0\n    while True:\n        check_cancelled()\n        suffix = '' if index == 0 else ' (' + str(index) + ')'\n        destination = stem.with_name(stem.name + suffix + '.zip')\n        try:\n            # Same filesystem: publish the completed archive atomically.\n            os.link(staged, destination)\n            return destination\n        except FileExistsError:\n            index += 1\n            continue\n        except OSError as error:\n            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):\n                raise\n        # Mounted Drive and other filesystems may not support hard links.\n        # Exclusive creation still prevents overwriting files or symlinks.\n        try:\n            output = destination.open('xb')\n        except FileExistsError:\n            index += 1\n            continue\n        try:\n            copied = 0\n            last_report = 0\n            size = staged.stat().st_size\n            with output, staged.open('rb') as inp:\n                while True:\n                    check_cancelled()\n                    chunk = inp.read(1024 * 1024)\n                    if not chunk:\n                        break\n                    output.write(chunk)\n                    copied += len(chunk)\n                    if time.monotonic() - last_report > 0.5:\n                        report(state='saving', done=copied, total=size)\n                        last_report = time.monotonic()\n            return destination\n        except BaseException:\n            destination.unlink(missing_ok=True)\n            raise\n\nsignal.signal(signal.SIGTERM, cancel)\nsignal.signal(signal.SIGINT, cancel)\nif hasattr(signal, 'SIGHUP'):\n    signal.signal(signal.SIGHUP, cancel)\ntry:\n    os.nice(10)\nexcept (AttributeError, OSError):\n    pass\ntry:\n    job.mkdir(mode=0o700, parents=True, exist_ok=True)\n    (job / 'pid').write_text(str(os.getpid()))\n    report(state='scanning')\n    if selection:\n        sources = selected_sources()\n        base = pathlib.Path(os.path.commonpath([p.parent for p in sources]))\n        stem = job.parent / 'selected-files'\n    else:\n        source = pathlib.Path(sys.argv[1]).absolute()\n        if not source.is_dir() or source.is_symlink() or source == pathlib.Path('/'):\n            raise ValueError('Select a regular folder below the filesystem root')\n        if source.name.startswith('.colab-folder-zip-'):\n            raise ValueError('Select your original folder, not a ZIP staging folder')\n        sources, base, stem = {source: True}, source.parent, source\n    entries = []\n    total = 0\n    for source, is_directory in sources.items():\n        for p, st in archive_entries(source, is_directory):\n            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):\n                raise ValueError('Cannot archive special file: ' + str(p))\n            entries.append((p, st))\n            if stat.S_ISREG(st.st_mode): total += st.st_size\n    done = 0\n    last = 0\n    count = 0\n    with zipfile.ZipFile(partial, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True, strict_timestamps=False) as z:\n        for p, before in entries:\n            check_cancelled()\n            rel = p.relative_to(base).as_posix()\n            if stat.S_ISLNK(before.st_mode):\n                info = zipfile.ZipInfo(rel)\n                info.create_system = 3\n                info.external_attr = (stat.S_IFLNK | 0o777) << 16\n                z.writestr(info, os.readlink(p).encode('utf-8'))\n                count += 1\n            elif stat.S_ISDIR(before.st_mode):\n                info = zipfile.ZipInfo.from_file(p, rel, strict_timestamps=False)\n                if not info.is_dir():\n                    raise RuntimeError('Folder changed before compression: ' + str(p))\n                z.writestr(info, b'')\n            else:\n                # Refuse a symlink swapped in after enumeration.\n                fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0))\n                with os.fdopen(fd, 'rb') as inp:\n                    now = os.fstat(inp.fileno())\n                    if (not stat.S_ISREG(now.st_mode) or not os.path.samestat(before, now) or\n                            (before.st_size, before.st_mtime_ns) != (now.st_size, now.st_mtime_ns)):\n                        raise RuntimeError('File changed before compression: ' + str(p))\n                    info = zipfile.ZipInfo.from_file(p, rel, strict_timestamps=False)\n                    info.compress_type = zipfile.ZIP_DEFLATED\n                    info._compresslevel = 1\n                    with z.open(info, 'w', force_zip64=True) as out:\n                        while True:\n                            check_cancelled()\n                            chunk = inp.read(1024 * 1024)\n                            if not chunk: break\n                            out.write(chunk); done += len(chunk)\n                            if time.monotonic() - last > 0.5:\n                                report(state='compressing', done=done, total=total, files=count)\n                                last = time.monotonic()\n                    after = os.fstat(inp.fileno())\n                    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):\n                        raise RuntimeError('File changed during compression: ' + str(p))\n                count += 1\n    saved = publish_archive(partial, stem)\n    partial.unlink(missing_ok=True)\n    report(state='ready', archive=str(saved), size=saved.stat().st_size, done=done, total=total, files=count)\nexcept BaseException as exc:\n    try: partial.unlink(missing_ok=True)\n    except OSError: pass\n    report(state='cancelled' if isinstance(exc, InterruptedError) else 'error', error=str(exc))\nfinally:\n    try: (job / 'pid').unlink(missing_ok=True)\n    except OSError: pass\n";
-const extractSource = "\"\"\"Extract into one archive-named directory beside the source.\"\"\"\nimport contextlib, hashlib, json, os, pathlib, signal, stat, sys, tarfile, time, zipfile\n\nsource = pathlib.Path(sys.argv[1]).absolute()\njob = pathlib.Path(sys.argv[2]).absolute()\nstarted = time.monotonic()\nfiles = folders = done = 0\nMAX_ENTRIES = 100000\nDIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\nfrom itertools import count\nfrom file_operations import Store, Transaction\nfile_store = Store()\ntransaction = Transaction(file_store, 'Extract: ' + source.name)\noverwrite = '--overwrite' in sys.argv\noverwrite_expected = {}\narchive_suffix = next((ext for ext in ('.tar.gz', '.tgz', '.tar', '.zip')\n                       if source.name.lower().endswith(ext)), '')\nfolder_name = source.name[:-len(archive_suffix)] if archive_suffix else source.name\nif folder_name in ('', '.', '..'):\n    folder_name = 'archive'\noutput_folder = source.parent / folder_name\noutput_identity = None\n\ndef reserve_folder(root_fd):\n    \"\"\"Reserve the entire output tree before writing any member.\"\"\"\n    global output_folder, output_identity\n    for index in count():\n        check_cancelled()\n        name = folder_name if index == 0 else f'{folder_name} ({index})'\n        path = source.parent / name\n        try:\n            file_store.path(path)\n        except ValueError:\n            if index == 0:  # A stem such as \"drive\" can designate a protected root.\n                continue\n            raise\n        try:\n            os.mkdir(name, mode=0o755, dir_fd=root_fd)\n            created = True\n        except FileExistsError:\n            if not overwrite or index != 0:\n                continue\n            created = False\n        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)\n        if not stat.S_ISDIR(info.st_mode):\n            if created:\n                raise RuntimeError('The extraction folder changed.')\n            continue\n        output_folder = path\n        output_identity = (info.st_dev, info.st_ino)\n        if created:\n            transaction.created(path, directory=True)\n        return\n\ndef report(**data):\n    data.update(path=str(source), destination=str(output_folder), files=files,\n                folders=folders, done=done, elapsed=round(time.monotonic() - started, 1))\n    tmp = job / 'status.tmp'\n    tmp.write_text(json.dumps(data), encoding='utf-8')\n    os.replace(tmp, job / 'status.json')\n\ndef cancel(*args):\n    raise InterruptedError('Extraction cancelled')\n\ndef check_cancelled():\n    if (job / 'cancel').exists():\n        cancel()\n\ndef member_path(name):\n    # Reject Windows separators/drives too, so archives remain unambiguous.\n    if not name or name.startswith('/') or '\\\\' in name or ':' in name or any(ord(c) < 32 or ord(c) == 127 for c in name):\n        raise ValueError('Unsafe archive path: ' + repr(name))\n    parts = tuple(p for p in name.split('/') if p not in ('', '.'))\n    if '..' in parts or any(p.startswith('.colab-folder-zip-') for p in parts):\n        raise ValueError('Unsafe archive path: ' + repr(name))\n    return parts\n\n@contextlib.contextmanager\ndef directory(root_fd, parts, create=False):\n    \"\"\"Resolve every component relative to an open directory, without symlinks.\"\"\"\n    global folders\n    fd = os.dup(root_fd)\n    traversed = []\n    try:\n        for part in parts:\n            traversed.append(part)\n            check_cancelled()\n            is_output = len(traversed) == 1 and output_identity is not None and part == output_folder.name\n            if create and not is_output:\n                try:\n                    os.mkdir(part, mode=0o755, dir_fd=fd)\n                    folders += 1\n                    transaction.created(source.parent.joinpath(*traversed), directory=True)\n                except FileExistsError:\n                    pass\n            child = os.open(part, DIR_FLAGS, dir_fd=fd)\n            if is_output:\n                info = os.fstat(child)\n                if (info.st_dev, info.st_ino) != output_identity:\n                    os.close(child)\n                    raise RuntimeError('The extraction folder changed; it was preserved.')\n            os.close(fd)\n            fd = child\n        yield fd\n    finally:\n        os.close(fd)\n\ndef check_destination(root_fd, parts, is_dir):\n    try:\n        with directory(root_fd, parts[:-1]) as parent:\n            try:\n                existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)\n            except FileNotFoundError:\n                return\n            if not is_dir and stat.S_ISREG(existing.st_mode):\n                overwrite_expected[parts] = transaction.store.fingerprint(source.parent.joinpath(*parts))\n                return\n            if not (is_dir and stat.S_ISDIR(existing.st_mode)):\n                raise FileExistsError('Already exists; nothing was overwritten: ' + '/'.join(parts))\n    except FileNotFoundError:\n        pass\n\ndef extract(root_fd, archive_file):\n    global files, done\n    is_zip = archive_suffix == '.zip'\n    if not archive_suffix:\n        raise ValueError('Supported archives: .zip, .tar, .tar.gz, .tgz')\n    opener = zipfile.ZipFile(archive_file) if is_zip else tarfile.open(fileobj=archive_file, mode='r:*')\n    with opener as archive:\n        entries, types, total = [], {}, 0\n        members = archive.infolist() if is_zip else archive\n        for index, item in enumerate(members):\n            check_cancelled()\n            if index >= MAX_ENTRIES:\n                raise ValueError('Archive exceeds the 100,000-entry limit')\n            parts = member_path(item.filename if is_zip else item.name)\n            is_dir = item.is_dir() if is_zip else item.isdir()\n            if is_zip:\n                mode = (item.external_attr >> 16) & 0xffff\n                kind = stat.S_IFMT(mode) if item.create_system == 3 else 0\n                if kind not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG):\n                    raise ValueError('Archive links and special files are not supported')\n                if item.flag_bits & 1:\n                    raise ValueError('Password-protected ZIP files are not supported')\n                size = item.file_size\n            else:\n                if not (is_dir or item.isfile()) or item.issparse():\n                    raise ValueError('Archive links, sparse files, and special files are not supported')\n                size = item.size\n            if not parts:\n                if is_dir:\n                    continue\n                raise ValueError('Empty archive filename')\n            if parts in types and not (types[parts] and is_dir):\n                raise ValueError('Duplicate archive path: ' + '/'.join(parts))\n            types[parts] = is_dir\n            entries.append((item, parts, is_dir, size))\n            if not is_dir:\n                total += size\n            if index % 500 == 0:\n                report(state='checking', total=total)\n        # Validate every archive path before creating the output folder.\n        for _, parts, is_dir, _ in entries:\n            check_cancelled()\n            if any(types.get(parts[:i]) is False for i in range(1, len(parts))):\n                raise ValueError('Archive uses a file as a directory: ' + '/'.join(parts))\n        space = os.fstatvfs(root_fd)\n        if total > space.f_bavail * space.f_frsize:\n            raise OSError('Not enough free disk space to extract this archive')\n        # Reuse a matching wrapper stored in the archive. With mixed roots,\n        # preserve every path exactly as stored inside the new output directory.\n        wrapped = bool(entries) and all(parts[0] == folder_name and (is_dir or len(parts) > 1)\n                                        for _, parts, is_dir, _ in entries)\n        reserve_folder(root_fd)\n        entries = [(item, (output_folder.name,) + (parts[1:] if wrapped else parts), is_dir, size)\n                   for item, parts, is_dir, size in entries]\n        if overwrite:\n            for _, parts, is_dir, _ in entries:\n                check_cancelled()\n                check_destination(root_fd, parts, is_dir)\n        report(state='extracting', total=total)\n        last = time.monotonic()\n        for item, parts, is_dir, size in entries:\n            check_cancelled()\n            with directory(root_fd, parts if is_dir else parts[:-1], create=True) as parent:\n                if is_dir:\n                    continue\n                destination = source.parent.joinpath(*parts)\n                replaced = None\n                if overwrite and os.path.lexists(destination):\n                    if parts not in overwrite_expected or transaction.store.fingerprint(destination) != overwrite_expected[parts]:\n                        raise RuntimeError('Destination changed after extraction preflight; it was preserved.')\n                    replaced = transaction.remove(destination, expected=overwrite_expected[parts])\n                # O_EXCL also rejects symlinks and files created after preflight.\n                fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,\n                             0o644, dir_fd=parent)\n                identity = os.fstat(fd)\n                digest = hashlib.sha256()\n                copied = 0\n                try:\n                    with os.fdopen(fd, 'wb') as output:\n                        inp = archive.open(item) if is_zip else archive.extractfile(item)\n                        with inp:\n                            copied = 0\n                            while True:\n                                check_cancelled()\n                                chunk = inp.read(min(1024 * 1024, size - copied + 1))\n                                if not chunk:\n                                    break\n                                if copied + len(chunk) > size:\n                                    raise ValueError('Archive entry exceeds its declared size')\n                                output.write(chunk)\n                                digest.update(chunk)\n                                copied += len(chunk)\n                                done += len(chunk)\n                                if time.monotonic() - last > 0.5:\n                                    report(state='extracting', total=total)\n                                    last = time.monotonic()\n                            if copied != size:\n                                raise ValueError('Archive entry is truncated')\n                except BaseException:\n                    now = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)\n                    if (now.st_dev, now.st_ino) == (identity.st_dev, identity.st_ino):\n                        if transaction.store.fingerprint(destination).get('hash') == digest.hexdigest():\n                            os.unlink(parts[-1], dir_fd=parent)\n                    raise\n                files += 1\n                after = transaction.store.fingerprint(destination)\n                if after['identity'][:2] != [identity.st_dev, identity.st_ino] or after.get('hash') != digest.hexdigest():\n                    raise RuntimeError('An extracted file changed during extraction; it was preserved.')\n                if replaced:\n                    replaced['after'] = after\n                else:\n                    transaction.created(destination, expected=after)\n        return total\n\nfor sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n    signal.signal(sig, cancel)\ntry:\n    os.nice(10)\nexcept (AttributeError, OSError):\n    pass\ntry:\n    job.mkdir(mode=0o700, parents=True, exist_ok=True)\n    (job / 'pid').write_text(str(os.getpid()))\n    report(state='checking', total=0)\n    check_cancelled()\n    with contextlib.ExitStack() as stack:\n        root = os.open('/', DIR_FLAGS)\n        stack.callback(os.close, root)\n        parent = stack.enter_context(directory(root, source.parent.parts[1:]))\n        fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)\n        archive_file = stack.enter_context(os.fdopen(fd, 'rb'))\n        before = os.fstat(fd)\n        if not stat.S_ISREG(before.st_mode):\n            raise ValueError('Select a regular archive file')\n        total = extract(parent, archive_file)\n        after = os.fstat(fd)\n        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):\n            raise RuntimeError('Archive changed during extraction; check the extracted files')\n    transaction.finish()\n    report(state='extracted', total=total)\nexcept BaseException as exc:\n    # Once committed, temporary originals have been discarded. A subsequent\n    # status-write failure must not remove the completed output.\n    completed = transaction.data['state'] == 'complete'\n    rollback = {'conflicts': []} if completed else file_store.rollback(transaction)\n    report(state='cancelled' if isinstance(exc, InterruptedError) else 'error',\n           error=str(exc), partial=completed or bool(rollback['conflicts']),\n           temporary_originals=[str(p) for p in transaction.buckets] if rollback['conflicts'] else [])\nfinally:\n    try:\n        (job / 'pid').unlink()\n    except OSError:\n        pass\n";
-const deleteSource = "\"\"\"Permanently delete selected files/folders without traversing symlink parents.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport shutil\nimport stat\nimport sys\n\n\ndef validate_path(value, root=Path('/content')):\n    # root is injectable only for disposable local tests, never a CLI argument.\n    path = Path(value)\n    if not path.is_absolute() or any(ord(c) < 32 or ord(c) == 127 for c in str(value)) or any(p in ('.', '..') for p in str(value).split('/')):\n        raise ValueError('Choose an absolute file or folder inside /content.')\n    try:\n        parts = path.relative_to(root).parts\n    except ValueError:\n        raise ValueError('Only files and folders inside /content can be deleted.')\n    if not parts or any(p.startswith('.colab-folder-zip-') for p in parts):\n        raise ValueError('Runtime roots and job folders cannot be deleted.')\n    if parts[0] == 'drive' and (len(parts) == 1 or\n            (parts[1] == 'MyDrive' and len(parts) == 2) or\n            (parts[1] == 'Shareddrives' and len(parts) <= 3)):\n        raise ValueError('Drive roots cannot be deleted.')\n    return path, parts\n\n\ndef remove_folder(value, root=Path('/content'), report=lambda **data: None):\n    return remove_item(value, True, root, report)\n\n\ndef runtime_mounts():\n    # Colab uses Linux overlayfs: regular files can have a different st_dev\n    # from their parent without being mounts. Use the kernel mount table,\n    # which also identifies same-device bind mounts that ismount() misses.\n    if not sys.platform.startswith('linux'):\n        return None\n    mounts = set()\n    try:\n        with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as source:\n            for line in source:\n                header, separator, filesystem = line.partition(' - ')\n                fields = header.split()\n                if not separator or len(fields) < 6 or len(filesystem.split()) < 3:\n                    raise ValueError('Invalid mount table.')\n                point = re.sub(r'\\\\(040|011|012|134)',\n                               lambda match: chr(int(match[1], 8)), fields[4])\n                if not point.startswith('/'):\n                    raise ValueError('Invalid mount path.')\n                mounts.add(Path(point))\n        if not mounts:\n            raise ValueError('Empty mount table.')\n    except (OSError, ValueError) as error:\n        raise RuntimeError('Cannot inspect runtime mounts. Nothing was deleted.') from error\n    return mounts\n\n\ndef remove_item(value, is_directory, root=Path('/content'), report=lambda **data: None):\n    path, parts = validate_path(value, root)\n    if is_directory and not getattr(shutil.rmtree, 'avoids_symlink_attacks', False):\n        raise RuntimeError('This runtime cannot safely delete folders without following links.')\n    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n    previous = os.open('.', flags)\n    parent = None\n    deleting = False\n    try:\n        # Pin each parent directory without resolving symlink aliases. Changing\n        # cwd is confined to this dedicated process; no notebook cwd is changed.\n        parent = os.open(root, flags)\n        for component in parts[:-1]:\n            child = os.open(component, flags, dir_fd=parent)\n            os.close(parent)\n            parent = child\n        os.fchdir(parent)\n        name = parts[-1]\n        before = os.stat(name, follow_symlinks=False)\n        if not (stat.S_ISDIR(before.st_mode) if is_directory else stat.S_ISREG(before.st_mode)):\n            raise ValueError('The selected item changed type or is a symbolic link/special file. Refresh Files before retrying.')\n        report(state='checking')\n        mounts = runtime_mounts()\n        # cwd is the pinned, physical parent, including on local systems where\n        # /var aliases /private/var. Compare whole paths, never name prefixes.\n        physical_path = Path.cwd() / name\n        mount_error = ('A mounted directory cannot be deleted. Choose a folder inside it.'\n                       if is_directory else 'A mounted file cannot be deleted.')\n        if mounts is not None and any(mount == physical_path or\n                (is_directory and physical_path in mount.parents) for mount in mounts):\n            raise ValueError(mount_error)\n        # Refuse mounted trees before deleting any contents. fwalk pins\n        # directories and never traverses symlinks; retain its device check\n        # for directory mounts appearing after the mount-table snapshot.\n        def walk_error(error):\n            raise error\n        if is_directory:\n            for current, dirs, files, fd in os.fwalk(name, follow_symlinks=False, onerror=walk_error):\n                if ((mounts is None and os.path.ismount(current)) or\n                        os.fstat(fd).st_dev != before.st_dev):\n                    raise ValueError(mount_error)\n        elif mounts is None and os.path.ismount(name):\n            raise ValueError(mount_error)\n        now = os.stat(name, follow_symlinks=False)\n        if (before.st_dev, before.st_ino) != (now.st_dev, now.st_ino):\n            raise RuntimeError('The selected item changed. Nothing was deleted.')\n        report(state='deleting')\n        deleting = True\n        if is_directory:\n            shutil.rmtree(name)\n        else:\n            os.unlink(name)\n        if os.path.lexists(name):\n            raise RuntimeError('The item still exists or was recreated by another process.')\n        report(state='deleted', path=str(path))\n    except Exception as error:\n        report(state='error', error=str(error), partial=deleting)\n        raise\n    finally:\n        os.fchdir(previous)\n        os.close(previous)\n        if parent is not None:\n            os.close(parent)\n\n\ndef deletion_plan(items, root=Path('/content')):\n    # Validate the entire request before deleting anything. Collapse parent/\n    # child selections so a selected tree is only processed once.\n    if not isinstance(items, list) or not items:\n        raise ValueError('Select at least one file or folder.')\n    unique = {}\n    for item in items:\n        if (not isinstance(item, dict) or not isinstance(item.get('path'), str)\n                or type(item.get('isDirectory')) is not bool):\n            raise ValueError('Invalid deletion selection.')\n        path = str(validate_path(item['path'], root)[0])\n        if path in unique and unique[path]['isDirectory'] != item['isDirectory']:\n            raise ValueError('Conflicting file types in selection.')\n        unique[path] = dict(path=path, isDirectory=item['isDirectory'])\n    directories = {path for path, item in unique.items() if item['isDirectory']}\n    return [item for path, item in unique.items()\n            if not any(str(parent) in directories for parent in Path(path).parents)]\n\n\ndef remove_selected(items, root=Path('/content'), report=lambda **data: None):\n    plan = deletion_plan(items, root)\n    results = []\n    def progress(**data):\n        report(state='deleting', total=len(plan), completed=len(results),\n               current=item['path'], phase=data['state'], results=list(results))\n    for item in plan:\n        last = {}\n        def item_report(**data):\n            last.update(data)\n            progress(**data)\n        try:\n            remove_item(item['path'], item['isDirectory'], root, item_report)\n            results.append(dict(path=item['path'], deleted=True))\n        except Exception as error:\n            results.append(dict(path=item['path'], deleted=False, error=str(error),\n                                partial=bool(last.get('partial', False))))\n        report(state='deleting', total=len(plan), completed=len(results),\n               current=item['path'], results=list(results))\n    report(state='complete', total=len(plan), completed=len(results), results=results)\n    return results\n\n\ndef main():\n    batch = len(sys.argv) > 1 and sys.argv[1] == '--batch'\n    source, job = sys.argv[2:] if batch else sys.argv[1:]\n    job = Path(job).absolute()\n    def report(**data):\n        temporary = job / 'status.tmp'\n        temporary.write_text(json.dumps(data), encoding='utf-8')\n        os.replace(temporary, job / 'status.json')\n    try:\n        if batch:\n            results = remove_selected(json.loads(Path(source).read_text(encoding='utf-8')), report=report)\n            return 0 if all(item['deleted'] for item in results) else 1\n        remove_folder(source, report=report)\n    except Exception as error:\n        if not (job / 'status.json').exists():\n            report(state='error', error=str(error), partial=False)\n        return 1\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main())\n";
+const extractSource = "\"\"\"Extract into one archive-named directory beside the source.\"\"\"\nimport contextlib, hashlib, json, os, pathlib, signal, stat, sys, tarfile, time, zipfile\n\nsource = pathlib.Path(sys.argv[1]).absolute()\njob = pathlib.Path(sys.argv[2]).absolute()\nstarted = time.monotonic()\nfiles = folders = done = 0\nMAX_ENTRIES = 100000\nDIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\nfrom itertools import count\nfrom file_operations import Store, Transaction\nfile_store = Store()\ntransaction = Transaction(file_store, 'Extract: ' + source.name)\noverwrite = '--overwrite' in sys.argv\noverwrite_expected = {}\narchive_suffix = next((ext for ext in ('.tar.gz', '.tgz', '.tar', '.zip')\n                       if source.name.lower().endswith(ext)), '')\nfolder_name = source.name[:-len(archive_suffix)] if archive_suffix else source.name\nif folder_name in ('', '.', '..'):\n    folder_name = 'archive'\noutput_folder = source.parent / folder_name\noutput_identity = None\n\ndef reserve_folder(root_fd):\n    \"\"\"Reserve the entire output tree before writing any member.\"\"\"\n    global output_folder, output_identity\n    for index in count():\n        check_cancelled()\n        name = folder_name if index == 0 else f'{folder_name} ({index})'\n        path = source.parent / name\n        try:\n            file_store.path(path)\n        except ValueError:\n            if index == 0:  # A stem such as \"drive\" can designate a protected root.\n                continue\n            raise\n        try:\n            os.mkdir(name, mode=0o755, dir_fd=root_fd)\n            created = True\n        except FileExistsError:\n            if not overwrite or index != 0:\n                continue\n            created = False\n        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)\n        if not stat.S_ISDIR(info.st_mode):\n            if created:\n                raise RuntimeError('The extraction folder changed.')\n            continue\n        output_folder = path\n        output_identity = (info.st_dev, info.st_ino)\n        if created:\n            transaction.created(path, directory=True)\n        return\n\ndef report(**data):\n    data.update(path=str(source), destination=str(output_folder), files=files,\n                folders=folders, done=done, elapsed=round(time.monotonic() - started, 1))\n    tmp = job / 'status.tmp'\n    tmp.write_text(json.dumps(data), encoding='utf-8')\n    os.replace(tmp, job / 'status.json')\n\ndef cancel(*args):\n    raise InterruptedError('Extraction cancelled')\n\ndef check_cancelled():\n    if (job / 'cancel').exists():\n        cancel()\n\ndef member_path(name):\n    # Reject Windows separators/drives too, so archives remain unambiguous.\n    if not name or name.startswith('/') or '\\\\' in name or ':' in name or any(ord(c) < 32 or ord(c) == 127 for c in name):\n        raise ValueError('Unsafe archive path: ' + repr(name))\n    parts = tuple(p for p in name.split('/') if p not in ('', '.'))\n    if '..' in parts or any(p.startswith('.colab-folder-zip-') for p in parts):\n        raise ValueError('Unsafe archive path: ' + repr(name))\n    return parts\n\n@contextlib.contextmanager\ndef directory(root_fd, parts, create=False):\n    \"\"\"Resolve every component relative to an open directory, without symlinks.\"\"\"\n    global folders\n    fd = os.dup(root_fd)\n    traversed = []\n    try:\n        for part in parts:\n            traversed.append(part)\n            check_cancelled()\n            is_output = len(traversed) == 1 and output_identity is not None and part == output_folder.name\n            if create and not is_output:\n                try:\n                    os.mkdir(part, mode=0o755, dir_fd=fd)\n                    folders += 1\n                    transaction.created(source.parent.joinpath(*traversed), directory=True)\n                except FileExistsError:\n                    pass\n            child = os.open(part, DIR_FLAGS, dir_fd=fd)\n            if is_output:\n                info = os.fstat(child)\n                if (info.st_dev, info.st_ino) != output_identity:\n                    os.close(child)\n                    raise RuntimeError('The extraction folder changed; it was preserved.')\n            os.close(fd)\n            fd = child\n        yield fd\n    finally:\n        os.close(fd)\n\ndef check_destination(root_fd, parts, is_dir):\n    try:\n        with directory(root_fd, parts[:-1]) as parent:\n            try:\n                existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)\n            except FileNotFoundError:\n                return\n            if not is_dir and stat.S_ISREG(existing.st_mode):\n                overwrite_expected[parts] = transaction.store.fingerprint(source.parent.joinpath(*parts))\n                return\n            if not (is_dir and stat.S_ISDIR(existing.st_mode)):\n                raise FileExistsError('Already exists; nothing was overwritten: ' + '/'.join(parts))\n    except FileNotFoundError:\n        pass\n\ndef archive_version(info):\n    return ':'.join(str(n) for n in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))\n\ndef extract(root_fd, archive_file):\n    global files, done\n    is_zip = archive_suffix == '.zip'\n    if not archive_suffix:\n        raise ValueError('Supported archives: .zip, .tar, .tar.gz, .tgz')\n    opener = zipfile.ZipFile(archive_file) if is_zip else tarfile.open(fileobj=archive_file, mode='r:*')\n    with opener as archive:\n        entries, types, total = [], {}, 0\n        members = archive.infolist() if is_zip else archive\n        for index, item in enumerate(members):\n            check_cancelled()\n            if index >= MAX_ENTRIES:\n                raise ValueError('Archive exceeds the 100,000-entry limit')\n            parts = member_path(item.filename if is_zip else item.name)\n            is_dir = item.is_dir() if is_zip else item.isdir()\n            if is_zip:\n                mode = (item.external_attr >> 16) & 0xffff\n                kind = stat.S_IFMT(mode) if item.create_system == 3 else 0\n                if kind not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG):\n                    raise ValueError('Archive links and special files are not supported')\n                if item.flag_bits & 1:\n                    raise ValueError('Password-protected ZIP files are not supported')\n                size = item.file_size\n            else:\n                if not (is_dir or item.isfile()) or item.issparse():\n                    raise ValueError('Archive links, sparse files, and special files are not supported')\n                size = item.size\n            if not parts:\n                if is_dir:\n                    continue\n                raise ValueError('Empty archive filename')\n            if parts in types and not (types[parts] and is_dir):\n                raise ValueError('Duplicate archive path: ' + '/'.join(parts))\n            types[parts] = is_dir\n            entries.append((item, parts, is_dir, size))\n            if not is_dir:\n                total += size\n            if index % 500 == 0:\n                report(state='checking', total=total)\n        # Validate every archive path before creating the output folder.\n        for _, parts, is_dir, _ in entries:\n            check_cancelled()\n            if any(types.get(parts[:i]) is False for i in range(1, len(parts))):\n                raise ValueError('Archive uses a file as a directory: ' + '/'.join(parts))\n        wrapped = bool(entries) and all(parts[0] == folder_name and (is_dir or len(parts) > 1)\n                                        for _, parts, is_dir, _ in entries)\n        space = os.fstatvfs(root_fd)\n        if total > space.f_bavail * space.f_frsize:\n            raise OSError('Not enough free disk space to extract this archive')\n        reserve_folder(root_fd)\n        entries = [(item, (output_folder.name,) + (parts[1:] if wrapped else parts), is_dir, size)\n                   for item, parts, is_dir, size in entries]\n        if overwrite:\n            for _, parts, is_dir, _ in entries:\n                check_cancelled()\n                check_destination(root_fd, parts, is_dir)\n        report(state='extracting', total=total)\n        last = time.monotonic()\n        for item, parts, is_dir, size in entries:\n            check_cancelled()\n            with directory(root_fd, parts if is_dir else parts[:-1], create=True) as parent:\n                if is_dir:\n                    continue\n                destination = source.parent.joinpath(*parts)\n                replaced = None\n                if overwrite and os.path.lexists(destination):\n                    if parts not in overwrite_expected or transaction.store.fingerprint(destination) != overwrite_expected[parts]:\n                        raise RuntimeError('Destination changed after extraction preflight; it was preserved.')\n                    replaced = transaction.remove(destination, expected=overwrite_expected[parts])\n                # O_EXCL also rejects symlinks and files created after preflight.\n                fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,\n                             0o644, dir_fd=parent)\n                identity = os.fstat(fd)\n                digest = hashlib.sha256()\n                copied = 0\n                try:\n                    with os.fdopen(fd, 'wb') as output:\n                        inp = archive.open(item) if is_zip else archive.extractfile(item)\n                        with inp:\n                            copied = 0\n                            while True:\n                                check_cancelled()\n                                chunk = inp.read(min(1024 * 1024, size - copied + 1))\n                                if not chunk:\n                                    break\n                                if copied + len(chunk) > size:\n                                    raise ValueError('Archive entry exceeds its declared size')\n                                output.write(chunk)\n                                digest.update(chunk)\n                                copied += len(chunk)\n                                done += len(chunk)\n                                if time.monotonic() - last > 0.5:\n                                    report(state='extracting', total=total)\n                                    last = time.monotonic()\n                            if copied != size:\n                                raise ValueError('Archive entry is truncated')\n                except BaseException:\n                    now = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)\n                    if (now.st_dev, now.st_ino) == (identity.st_dev, identity.st_ino):\n                        if transaction.store.fingerprint(destination).get('hash') == digest.hexdigest():\n                            os.unlink(parts[-1], dir_fd=parent)\n                    raise\n                files += 1\n                after = transaction.store.fingerprint(destination)\n                if after['identity'][:2] != [identity.st_dev, identity.st_ino] or after.get('hash') != digest.hexdigest():\n                    raise RuntimeError('An extracted file changed during extraction; it was preserved.')\n                if replaced:\n                    replaced['after'] = after\n                else:\n                    transaction.created(destination, expected=after)\n        return total\n\nfor sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n    signal.signal(sig, cancel)\ntry:\n    os.nice(10)\nexcept (AttributeError, OSError):\n    pass\ntry:\n    job.mkdir(mode=0o700, parents=True, exist_ok=True)\n    (job / 'pid').write_text(str(os.getpid()))\n    report(state='checking', total=0)\n    check_cancelled()\n    with contextlib.ExitStack() as stack:\n        root = os.open('/', DIR_FLAGS)\n        stack.callback(os.close, root)\n        parent = stack.enter_context(directory(root, source.parent.parts[1:]))\n        fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)\n        archive_file = stack.enter_context(os.fdopen(fd, 'rb'))\n        before = os.fstat(fd)\n        if not stat.S_ISREG(before.st_mode):\n            raise ValueError('Select a regular archive file')\n        total = extract(parent, archive_file)\n        after = os.fstat(fd)\n        if archive_version(before) != archive_version(after):\n            raise RuntimeError('Archive changed during extraction; check the extracted files')\n    check_cancelled()\n    transaction.finish()\n    report(state='extracted', total=total)\nexcept BaseException as exc:\n    # Once committed, temporary originals have been discarded. A subsequent\n    # status-write failure must not remove the completed output.\n    completed = transaction.data['state'] == 'complete'\n    rollback = {'conflicts': []} if completed else file_store.rollback(transaction)\n    report(state='cancelled' if isinstance(exc, InterruptedError) else 'error',\n           error=str(exc), partial=completed or bool(rollback['conflicts']),\n           temporary_originals=[str(p) for p in transaction.buckets] if rollback['conflicts'] else [])\nfinally:\n    try:\n        (job / 'pid').unlink()\n    except OSError:\n        pass\n";
+const deleteSource = "\"\"\"Permanently delete selected files/folders without traversing symlink parents.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport shutil\nimport stat\nimport sys\n\n\ndef validate_path(value, root=Path('/content')):\n    # root is injectable only for disposable local tests, never a CLI argument.\n    path = Path(value)\n    if not path.is_absolute() or any(ord(c) < 32 or ord(c) == 127 for c in str(value)) or any(p in ('.', '..') for p in str(value).split('/')):\n        raise ValueError('Choose an absolute file or folder inside /content.')\n    try:\n        parts = path.relative_to(root).parts\n    except ValueError:\n        raise ValueError('Only files and folders inside /content can be deleted.')\n    if not parts or any(p.startswith('.colab-folder-zip-') for p in parts):\n        raise ValueError('Runtime roots and job folders cannot be deleted.')\n    if parts[0] == 'drive' and (len(parts) == 1 or\n            (parts[1] == 'MyDrive' and len(parts) == 2) or\n            (parts[1] == 'Shareddrives' and len(parts) <= 3)):\n        raise ValueError('Drive roots cannot be deleted.')\n    return path, parts\n\n\ndef remove_folder(value, root=Path('/content'), report=lambda **data: None):\n    return remove_item(value, True, root, report)\n\n\ndef runtime_mounts():\n    # Colab uses Linux overlayfs: regular files can have a different st_dev\n    # from their parent without being mounts. Use the kernel mount table,\n    # which also identifies same-device bind mounts that ismount() misses.\n    if not sys.platform.startswith('linux'):\n        return None\n    mounts = set()\n    try:\n        with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as source:\n            for line in source:\n                header, separator, filesystem = line.partition(' - ')\n                fields = header.split()\n                if not separator or len(fields) < 6 or len(filesystem.split()) < 3:\n                    raise ValueError('Invalid mount table.')\n                point = re.sub(r'\\\\(040|011|012|134)',\n                               lambda match: chr(int(match[1], 8)), fields[4])\n                if not point.startswith('/'):\n                    raise ValueError('Invalid mount path.')\n                mounts.add(Path(point))\n        if not mounts:\n            raise ValueError('Empty mount table.')\n    except (OSError, ValueError) as error:\n        raise RuntimeError('Cannot inspect runtime mounts. Nothing was deleted.') from error\n    return mounts\n\n\ndef remove_item(value, is_directory, root=Path('/content'), report=lambda **data: None):\n    path, parts = validate_path(value, root)\n    if is_directory and not getattr(shutil.rmtree, 'avoids_symlink_attacks', False):\n        raise RuntimeError('This runtime cannot safely delete folders without following links.')\n    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n    previous = os.open('.', flags)\n    parent = None\n    deleting = False\n    try:\n        # Pin each parent directory without resolving symlink aliases. Changing\n        # cwd is confined to this dedicated process; no notebook cwd is changed.\n        parent = os.open(root, flags)\n        for component in parts[:-1]:\n            child = os.open(component, flags, dir_fd=parent)\n            os.close(parent)\n            parent = child\n        os.fchdir(parent)\n        name = parts[-1]\n        before = os.stat(name, follow_symlinks=False)\n        if not (stat.S_ISDIR(before.st_mode) if is_directory else stat.S_ISREG(before.st_mode)):\n            raise ValueError('The selected item changed type or is a symbolic link/special file. Refresh Files before retrying.')\n        report(state='checking')\n        mounts = runtime_mounts()\n        # cwd is the pinned, physical parent, including on local systems where\n        # /var aliases /private/var. Compare whole paths, never name prefixes.\n        physical_path = Path.cwd() / name\n        mount_error = ('A mounted directory cannot be deleted. Choose a folder inside it.'\n                       if is_directory else 'A mounted file cannot be deleted.')\n        if mounts is not None and any(mount == physical_path or\n                (is_directory and physical_path in mount.parents) for mount in mounts):\n            raise ValueError(mount_error)\n        # Refuse mounted trees before deleting any contents. fwalk pins\n        # directories and never traverses symlinks; retain its device check\n        # for directory mounts appearing after the mount-table snapshot.\n        def walk_error(error):\n            raise error\n        if is_directory:\n            for current, dirs, files, fd in os.fwalk(name, follow_symlinks=False, onerror=walk_error):\n                if ((mounts is None and os.path.ismount(current)) or\n                        os.fstat(fd).st_dev != before.st_dev):\n                    raise ValueError(mount_error)\n        elif mounts is None and os.path.ismount(name):\n            raise ValueError(mount_error)\n        now = os.stat(name, follow_symlinks=False)\n        if (before.st_dev, before.st_ino) != (now.st_dev, now.st_ino):\n            raise RuntimeError('The selected item changed. Nothing was deleted.')\n        report(state='deleting')\n        deleting = True\n        if is_directory:\n            shutil.rmtree(name)\n        else:\n            os.unlink(name)\n        if os.path.lexists(name):\n            raise RuntimeError('The item still exists or was recreated by another process.')\n        report(state='deleted', path=str(path))\n    except Exception as error:\n        report(state='error', error=str(error), partial=deleting)\n        raise\n    finally:\n        os.fchdir(previous)\n        os.close(previous)\n        if parent is not None:\n            os.close(parent)\n\n\ndef deletion_plan(items, root=Path('/content')):\n    # Validate the entire request before deleting anything. Collapse parent/\n    # child selections so a selected tree is only processed once.\n    if not isinstance(items, list) or not items:\n        raise ValueError('Select at least one file or folder.')\n    unique = {}\n    for item in items:\n        if (not isinstance(item, dict) or not isinstance(item.get('path'), str)\n                or type(item.get('isDirectory')) is not bool):\n            raise ValueError('Invalid deletion selection.')\n        path = str(validate_path(item['path'], root)[0])\n        if path in unique and unique[path]['isDirectory'] != item['isDirectory']:\n            raise ValueError('Conflicting file types in selection.')\n        unique[path] = dict(path=path, isDirectory=item['isDirectory'])\n    directories = {path for path, item in unique.items() if item['isDirectory']}\n    return [item for path, item in unique.items()\n            if not any(str(parent) in directories for parent in Path(path).parents)]\n\n\nclass DeleteCancelled(Exception):\n    pass\n\n\ndef remove_selected(items, root=Path('/content'), report=lambda **data: None, check_cancelled=lambda: None):\n    plan = deletion_plan(items, root)\n    results = []\n    def progress(**data):\n        report(state='deleting', total=len(plan), completed=len(results),\n               current=item['path'], phase=data['state'], results=list(results))\n    for item in plan:\n        last = {}\n        def item_report(**data):\n            last.update(data)\n            progress(**data)\n        try:\n            check_cancelled()\n            remove_item(item['path'], item['isDirectory'], root, item_report)\n            results.append(dict(path=item['path'], deleted=True))\n        except DeleteCancelled as error:\n            if last.get('partial'):\n                results.append(dict(path=item['path'], deleted=False, error=str(error), partial=True))\n            report(state='cancelled', total=len(plan), completed=len(results), results=results)\n            return results\n        except Exception as error:\n            results.append(dict(path=item['path'], deleted=False, error=str(error),\n                                partial=bool(last.get('partial', False))))\n        report(state='deleting', total=len(plan), completed=len(results),\n               current=item['path'], results=list(results))\n    report(state='complete', total=len(plan), completed=len(results), results=results)\n    return results\n\n\ndef main():\n    batch = len(sys.argv) > 1 and sys.argv[1] == '--batch'\n    source, job = sys.argv[2:] if batch else sys.argv[1:]\n    job = Path(job).absolute()\n    state = None\n    def report(**data):\n        nonlocal state\n        state = data['state']\n        temporary = job / 'status.tmp'\n        temporary.write_text(json.dumps(data), encoding='utf-8')\n        os.replace(temporary, job / 'status.json')\n    def check_cancelled():\n        if (job / 'cancel').exists():\n            raise DeleteCancelled('Deletion stopped. Previously removed contents cannot be restored.')\n\n    # The worker is a dedicated process. Keep shutil's fd-safe rmtree and check\n    # its individual filesystem operations, including inside one large folder.\n    def before_delete(event, args):\n        if event in ('os.scandir', 'os.remove', 'os.rmdir'):\n            check_cancelled()\n    sys.addaudithook(before_delete)\n    try:\n        if batch:\n            results = remove_selected(json.loads(Path(source).read_text(encoding='utf-8')), report=report, check_cancelled=check_cancelled)\n            if state == 'cancelled':\n                return 130\n            return 0 if all(item['deleted'] for item in results) else 1\n        remove_folder(source, report=report)\n    except Exception as error:\n        if not (job / 'status.json').exists():\n            report(state='error', error=str(error), partial=False)\n        return 1\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main())\n";
 const detailsSource = "\"\"\"Read folder metadata without reading file contents or following child links.\"\"\"\nimport heapq\nimport json\nimport os\nfrom pathlib import Path\nimport signal\nimport stat\nimport sys\nimport time\n\n\ndef scan_folder(value, report=lambda **data: None, cancelled=lambda: False):\n    source = Path(value)\n    if not source.is_absolute() or source == Path('/') or any(p in ('.', '..') for p in str(value).split('/')):\n        raise ValueError('Choose an absolute folder below the filesystem root.')\n    if source.name.startswith('.colab-folder-zip-'):\n        raise ValueError('Choose your original folder, not an extension job folder.')\n    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n    counts = dict(bytes=0, files=0, folders=0, links=0, special=0, skipped=0, excluded=0)\n    largest, errors, stack = [], [], []\n    started = time.monotonic()\n    last_report = 0\n\n    def check():\n        if cancelled():\n            raise InterruptedError('Folder scan cancelled.')\n\n    def snapshot(state):\n        return dict(state=state, path=str(source), **counts,\n                    largest=[dict(path=name, size=size) for size, name in sorted(largest, key=lambda x: (-x[0], x[1]))],\n                    errors=list(errors), elapsed=round(time.monotonic() - started, 1))\n\n    def tick(force=False):\n        nonlocal last_report\n        check()\n        now = time.monotonic()\n        if force or now - last_report >= 0.4:\n            report(**snapshot('scanning'))\n            last_report = now\n\n    def skipped(name, error):\n        counts['skipped'] += 1\n        if len(errors) < 5:\n            errors.append(dict(path=name, error=str(error)))\n\n    def push(fd, relative):\n        try:\n            iterator = os.scandir(fd)\n        except BaseException:\n            os.close(fd)\n            raise\n        stack.append((fd, iterator, relative))\n\n    try:\n        check()\n        push(os.open(source, flags), '')\n        tick(force=True)\n        while stack:\n            tick()\n            fd, iterator, relative = stack[-1]\n            try:\n                entry = next(iterator)\n            except (StopIteration, OSError) as error:\n                if isinstance(error, OSError):\n                    skipped(relative or '.', error)\n                iterator.close()\n                os.close(fd)\n                stack.pop()\n                continue\n            name = relative + '/' + entry.name if relative else entry.name\n            try:\n                info = entry.stat(follow_symlinks=False)\n                if stat.S_ISDIR(info.st_mode):\n                    if entry.name.startswith('.colab-folder-zip-'):\n                        counts['excluded'] += 1\n                        continue\n                    counts['folders'] += 1\n                    # Descriptor-relative, no-follow opens also reject a child\n                    # swapped for a symlink between stat and traversal.\n                    child = os.open(entry.name, flags, dir_fd=fd)\n                    try:\n                        current = os.fstat(child)\n                        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):\n                            raise OSError('Folder changed during the scan.')\n                    except BaseException:\n                        os.close(child)\n                        raise\n                    push(child, name)\n                elif stat.S_ISREG(info.st_mode):\n                    counts['files'] += 1\n                    counts['bytes'] += info.st_size\n                    item = (info.st_size, name)\n                    if len(largest) < 10:\n                        heapq.heappush(largest, item)\n                    else:\n                        heapq.heappushpop(largest, item)\n                elif stat.S_ISLNK(info.st_mode):\n                    counts['links'] += 1\n                else:\n                    counts['special'] += 1\n            except OSError as error:\n                skipped(name, error)\n        check()\n        result = snapshot('details')\n        report(**result)\n        return result\n    finally:\n        for fd, iterator, _ in reversed(stack):\n            iterator.close()\n            os.close(fd)\n\n\ndef main():\n    source, directory = sys.argv[1:]\n    job = Path(directory)\n    def report(**data):\n        temporary = job / 'status.tmp'\n        temporary.write_text(json.dumps(data), encoding='utf-8')\n        os.replace(temporary, job / 'status.json')\n    def cancel(*args):\n        raise InterruptedError('Folder scan cancelled.')\n    for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):\n        if hasattr(signal, name):\n            signal.signal(getattr(signal, name), cancel)\n    try:\n        try:\n            os.nice(10)\n        except (AttributeError, OSError):\n            pass\n        scan_folder(source, report=report, cancelled=lambda: (job / 'cancel').exists())\n    except BaseException as error:\n        report(state='cancelled' if isinstance(error, InterruptedError) else 'error', error=str(error))\n        return 1\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main())\n";
 const fileOperationsSource = "\"\"\"Temporary staging and rollback for in-flight extraction.\n\nNo completed-operation history or user-triggered reversal is retained.\n\"\"\"\nimport contextlib\nimport ctypes\nimport hashlib\nimport os\nfrom pathlib import Path\nimport shutil\nimport stat\nimport uuid\n\nPREFIX = '.colab-folder-zip-'\nFLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n\n\ndef rename_exclusive(src, dst, src_fd, dst_fd):\n    \"\"\"Atomic no-replace rename, including directories. Fail closed otherwise.\"\"\"\n    libc = ctypes.CDLL(None, use_errno=True)\n    if hasattr(libc, 'renameat2'):\n        result = libc.renameat2(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 1)\n    elif hasattr(libc, 'renameatx_np'):  # macOS local test fixtures\n        result = libc.renameatx_np(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 4)\n    else:\n        raise OSError('This filesystem cannot safely rename without overwriting.')\n    if result:\n        code = ctypes.get_errno()\n        raise OSError(code, os.strerror(code))\n\n\nclass Store:\n    def __init__(self, root=Path('/content')):\n        self.root = Path(root).absolute()\n\n    def path(self, value, internal=False):\n        p = Path(value)\n        if not p.is_absolute() or any(c in str(value) for c in ('\\x00',)) or any(\n                ord(c) < 32 or ord(c) == 127 for c in str(value)):\n            raise ValueError('Choose an absolute path inside /content.')\n        if any(c in ('.', '..') for c in str(value).split('/')):\n            raise ValueError('Relative path components are not supported.')\n        parts = p.relative_to(self.root).parts\n        if not parts or (not internal and any(c.startswith(PREFIX) for c in parts)):\n            raise ValueError('Runtime roots and temporary folders are protected.')\n        if parts[0] == 'drive' and (len(parts) == 1 or\n                (parts[1] == 'MyDrive' and len(parts) == 2) or\n                (parts[1] == 'Shareddrives' and len(parts) <= 3)):\n            raise ValueError('Drive roots are protected.')\n        return p\n\n    @contextlib.contextmanager\n    def parent(self, path):\n        # Pin all ancestors. No symlink traversal, even if a parent is swapped.\n        fd = os.open('/', FLAGS)\n        try:\n            for part in Path(path).parent.parts[1:]:\n                child = os.open(part, FLAGS, dir_fd=fd)\n                os.close(fd)\n                fd = child\n            yield fd\n        finally:\n            os.close(fd)\n\n    def fingerprint(self, path):\n        \"\"\"Content hash plus identity/metadata. Changes during hashing fail.\"\"\"\n        path = Path(path)\n        with self.parent(path) as parent:\n            return self._fingerprint(parent, path.name)\n\n    def _fingerprint(self, parent, name):\n        try:\n            before = os.stat(name, dir_fd=parent, follow_symlinks=False)\n        except FileNotFoundError:\n            return None\n        identity = [before.st_dev, before.st_ino, before.st_mode]\n        if stat.S_ISLNK(before.st_mode):\n            return {'kind': 'link', 'identity': identity, 'target': os.readlink(name, dir_fd=parent)}\n        if stat.S_ISREG(before.st_mode):\n            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)\n            with os.fdopen(fd, 'rb') as inp:\n                if os.fstat(inp.fileno()).st_ino != before.st_ino:\n                    raise RuntimeError('File was replaced during verification.')\n                h = hashlib.sha256()\n                for chunk in iter(lambda: inp.read(1024 * 1024), b''):\n                    h.update(chunk)\n                after = os.fstat(inp.fileno())\n            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (\n                    after.st_size, after.st_mtime_ns, after.st_ctime_ns):\n                raise RuntimeError('File changed during verification.')\n            return {'kind': 'file', 'identity': identity, 'size': before.st_size,\n                    'mtime': before.st_mtime_ns, 'hash': h.hexdigest()}\n        if stat.S_ISDIR(before.st_mode):\n            fd = os.open(name, FLAGS, dir_fd=parent)\n            try:\n                if os.fstat(fd).st_ino != before.st_ino:\n                    raise RuntimeError('Directory was replaced during verification.')\n                names = sorted(os.listdir(fd))\n                children = {}\n                for child in names:\n                    value = self._fingerprint(fd, child)\n                    if value is None:\n                        raise RuntimeError('Folder changed during verification.')\n                    if value['identity'][0] != before.st_dev:\n                        raise ValueError('Folders containing mount points are not supported.')\n                    children[child] = value\n                if names != sorted(os.listdir(fd)):\n                    raise RuntimeError('Folder changed during verification.')\n                return {'kind': 'directory', 'identity': identity, 'children': children}\n            finally:\n                os.close(fd)\n        raise ValueError('Special files are not supported.')\n\n    def move(self, source, destination, expected):\n        source, destination = Path(source), Path(destination)\n        with self.parent(source) as sf, self.parent(destination) as df:\n            if self._fingerprint(sf, source.name) != expected:\n                raise RuntimeError('The item changed; it was preserved.')\n            rename_exclusive(source.name, destination.name, sf, df)\n\n    def rollback(self, transaction):\n        d = transaction.data\n        conflicts = []\n        for change in reversed(d['changes']):\n            if change.get('rolled_back'):\n                continue\n            path = self.path(change['path'])\n            try:\n                if change['kind'] == 'directory':\n                    with self.parent(path) as parent:\n                        now = self._fingerprint(parent, path.name)\n                        if now is None:\n                            pass\n                        elif now['identity'] != change['after']['identity'] or now.get('children'):\n                            raise RuntimeError('The folder contains later changes.')\n                        else:\n                            os.rmdir(path.name, dir_fd=parent)\n                else:\n                    now = self.fingerprint(path)\n                    if now is None and not change.get('published', True) and not change.get('backup'):\n                        change['rolled_back'] = True\n                        continue\n                    # If publication failed after backing up the original, its\n                    # empty location can still be restored without deleting data.\n                    unpublished = now is None and change.get('backup') and not change.get('published', True)\n                    if now != change.get('after') and not unpublished:\n                        raise RuntimeError('The item was changed or replaced after this action.')\n                    backup = change.get('backup')\n                    if backup:\n                        backup = self.path(backup, internal=True)\n                        if self.fingerprint(backup) != change['before']:\n                            raise RuntimeError('The temporary original was changed or is unavailable.')\n                    if now is not None:\n                        bucket = self.path(change['bucket'], internal=True)\n                        discarded = bucket / ('discarded-' + uuid.uuid4().hex)\n                        self.move(path, discarded, now)\n                    if backup:\n                        try:\n                            self.move(backup, path, change['before'])\n                        except BaseException:\n                            # Restore the visible output if restoring the original failed.\n                            if now is not None and self.fingerprint(path) is None:\n                                self.move(discarded, path, now)\n                            raise\n                change['rolled_back'] = True\n            except (OSError, ValueError, RuntimeError) as error:\n                conflicts.append({'path': str(path), 'reason': str(error)})\n        d['state'] = 'conflict' if conflicts else 'rolled_back'\n        if not conflicts:\n            try:\n                transaction.clean()\n            except (OSError, RuntimeError) as error:\n                conflicts.append({'path': ', '.join(map(str, transaction.buckets)), 'reason': str(error)})\n        return {'state': d['state'], 'conflicts': conflicts}\n\nclass Transaction:\n    def __init__(self, store, label):\n        self.store = store\n        self.id = str(uuid.uuid4())\n        self.data = {'label': label, 'state': 'pending', 'changes': []}\n        self.buckets = {}\n\n    def clean(self):\n        # Only this operation's private staging directories are disposable.\n        for bucket, identity in self.buckets.items():\n            with self.store.parent(bucket) as parent:\n                try:\n                    before = os.stat(bucket.name, dir_fd=parent, follow_symlinks=False)\n                except FileNotFoundError:\n                    continue\n                if (before.st_dev, before.st_ino) != identity or not stat.S_ISDIR(before.st_mode):\n                    raise RuntimeError('Temporary directory was replaced; it was preserved.')\n                # rmtree is symlink-resistant on supported hosted runtimes.\n                if not shutil.rmtree.avoids_symlink_attacks:\n                    raise RuntimeError('Safe temporary-file cleanup is unavailable.')\n                previous = os.open('.', FLAGS)\n                try:\n                    os.fchdir(parent)\n                    shutil.rmtree(bucket.name)\n                finally:\n                    os.fchdir(previous)\n                    os.close(previous)\n\n    def finish(self):\n        self.data['state'] = 'complete'\n        try:\n            self.clean()\n        except (OSError, RuntimeError):\n            # The operation already succeeded. Leave staging for manual cleanup.\n            pass\n\n    def bucket(self, path):\n        path = Path(path)\n        parts = path.relative_to(self.store.root).parts\n        anchor = self.store.root\n        if parts[:2] == ('drive', 'MyDrive'):\n            anchor = self.store.root / 'drive' / 'MyDrive'\n        elif parts[:2] == ('drive', 'Shareddrives') and len(parts) > 3:\n            anchor = self.store.root.joinpath(*parts[:3])\n        # A custom mount keeps its temporary files on that filesystem.\n        for ancestor in reversed(path.parent.parents):\n            if ancestor != self.store.root and self.store.root in ancestor.parents and os.path.ismount(ancestor):\n                anchor = ancestor\n        if os.path.ismount(path.parent):\n            anchor = path.parent\n        bucket = anchor / (PREFIX + 'transaction-' + self.id)\n        with self.store.parent(bucket) as parent:\n            try:\n                os.mkdir(bucket.name, 0o700, dir_fd=parent)\n            except FileExistsError:\n                pass\n            fd = os.open(bucket.name, FLAGS, dir_fd=parent)\n            info = os.fstat(fd)\n            os.close(fd)\n        identity = (info.st_dev, info.st_ino)\n        if bucket in self.buckets and self.buckets[bucket] != identity:\n            raise RuntimeError('Temporary directory was replaced; it was preserved.')\n        self.buckets[bucket] = identity\n        return bucket\n\n    def created(self, path, directory=False, expected=None):\n        path = self.store.path(str(path))\n        after = self.store.fingerprint(path)\n        if expected is not None and after != expected:\n            raise RuntimeError('The created item changed before recording; it was preserved.')\n        change = {'kind': 'directory' if directory else 'write',\n                  'path': str(path), 'after': after,\n                  'bucket': str(self.bucket(path))}\n        self.data['changes'].append(change)\n        return change\n\n    def remove(self, path, expected=None):\n        path = self.store.path(str(path))\n        before = self.store.fingerprint(path)\n        if expected is not None and before != expected:\n            raise RuntimeError('The item changed before replacement; it was preserved.')\n        if before is None:\n            raise FileNotFoundError(str(path))\n        if os.path.ismount(path):\n            raise ValueError('Mount points are protected.')\n        bucket = self.bucket(path)\n        backup = bucket / uuid.uuid4().hex\n        change = {'kind': 'write', 'path': str(path), 'before': before,\n                  'backup': str(backup), 'bucket': str(bucket), 'after': None}\n        self.data['changes'].append(change)\n        self.store.move(path, backup, before)\n        return change\n";
-// A self-contained Material-style ring that inherits Colab's theme colours.
-// Shadow DOM prevents notebook or page styles from changing its geometry.
-function createProgress(label){
+// Colab's file downloader uses the Google Symbols "cancel" icon at 26 px.
+const cancelIconStyle=`
+  .cfz-cancel-icon{--md-icon-size:26px;width:26px;height:26px;pointer-events:none}
+  .cfz-cancel-icon:not(:defined){display:grid;place-items:center;font-size:0}
+  .cfz-cancel-icon:not(:defined)::before{content:'⊗';font:24px/1 sans-serif}
+`;
+function createCancelIcon(){
+  const icon=document.createElement('md-icon');
+  icon.className='cfz-cancel-icon';icon.textContent='cancel';icon.setAttribute('aria-hidden','true');
+  return icon;
+}
+
+function createProgress(label,onCancel,cancelOnToolbarHover=true){
   const element=document.createElement('span');element.dataset.cfzProgress='';
-  element.setAttribute('role','progressbar');element.setAttribute('aria-valuemin','0');element.setAttribute('aria-valuemax','100');
+
   const shadow=element.attachShadow({mode:'open'});
   const style=document.createElement('style');style.textContent=`
-    :host{display:inline-flex;width:18px;height:18px;flex:0 0 18px;vertical-align:middle;color:var(--colab-primary-color,#1a73e8)}
-    svg{display:block;width:100%;height:100%;overflow:visible;transform:rotate(-90deg)}
+    ${cancelIconStyle}
+    :host{position:relative;display:inline-flex;width:20px;height:20px;flex:0 0 20px;vertical-align:middle}
+    button{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:26px;height:26px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:transparent;color:var(--colab-primary-text-color,inherit);cursor:pointer;opacity:0;pointer-events:none}
+    :host(:hover) button,:host-context(.file-title-row:hover) button,${cancelOnToolbarHover?':host-context(.file-tree-buttons:hover) button,':''}:host-context([data-cfz-content-shortcut]:hover) button,:host-context(.status-row:hover) button,button:focus-visible{opacity:1;pointer-events:auto}
+    button:focus-visible{outline:2px solid var(--colab-primary-color,#1a73e8);outline-offset:1px}
+    @media(hover:none){button{opacity:1;pointer-events:auto}}
+    button[hidden]{display:none}
+    svg{color:var(--colab-primary-color,#1a73e8);display:block;width:100%;height:100%;overflow:visible;transform:rotate(-90deg)}
     circle{fill:none;stroke:currentColor;stroke-width:2;transform-origin:center}
     .track{opacity:.18}.arc{stroke-linecap:round;stroke-dasharray:100;transition:stroke-dashoffset .18s linear}
     :host([data-indeterminate]) svg{animation:cfz-rotate 1.4s linear infinite}
@@ -187,47 +203,68 @@ function createProgress(label){
     @keyframes cfz-sweep{0%{stroke-dasharray:8 100;stroke-dashoffset:0}50%{stroke-dasharray:72 100;stroke-dashoffset:-20}100%{stroke-dasharray:8 100;stroke-dashoffset:-100}}
     @media(prefers-reduced-motion:reduce){svg,.arc{animation:none!important}.arc{transition:none}:host([data-indeterminate]) .arc{stroke-dasharray:65 100}}
   `;
-  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 20 20');svg.setAttribute('aria-hidden','true');
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 20 20');svg.setAttribute('role','progressbar');svg.setAttribute('aria-valuemin','0');svg.setAttribute('aria-valuemax','100');
   for(const name of ['track','arc']){
     const circle=document.createElementNS(svg.namespaceURI,'circle');
     for(const [key,value] of Object.entries({class:name,cx:'10',cy:'10',r:'8',pathLength:'100'}))circle.setAttribute(key,value);
     svg.append(circle);
   }
   shadow.append(style,svg);
+  const button=document.createElement('button');
+  if(onCancel){
+    button.type='button';button.append(createCancelIcon());
+    for(const type of ['pointerdown','mousedown','pointerup','mouseup','dblclick','keydown','keyup']){
+      button.addEventListener(type,event=>{
+        event.stopPropagation();
+        // Keep the row stationary between pointer press and release in Colab.
+        if(type==='mousedown'&&event.button===0)event.preventDefault();
+      });
+    }
+    button.addEventListener('click',event=>{
+      event.preventDefault();event.stopPropagation();
+      if(event.isTrusted&&!button.hidden)onCancel();
+    });
+    shadow.append(button);
+  }
   const arc=svg.lastElementChild;
-  const update=(label,fraction=null)=>{
+  const update=(label,fraction=null,cancellable=true,cancelLabel='Cancel action')=>{
+    if(onCancel){button.title=cancelLabel;button.setAttribute('aria-label',cancelLabel);}
+    button.hidden=!cancellable;
     const known=typeof fraction==='number'&&Number.isFinite(fraction);
     const percent=known?Math.round(Math.min(1,Math.max(0,fraction))*100):null;
-    element.setAttribute('aria-label',label);element.setAttribute('aria-valuetext',label);
+    svg.setAttribute('aria-label',label);svg.setAttribute('aria-valuetext',label);
     element.toggleAttribute('data-indeterminate',!known);
-    if(known){element.setAttribute('aria-valuenow',String(percent));arc.style.strokeDashoffset=String(100-percent);}
-    else{element.removeAttribute('aria-valuenow');arc.style.removeProperty('stroke-dashoffset');}
+    if(known){svg.setAttribute('aria-valuenow',String(percent));arc.style.strokeDashoffset=String(100-percent);}
+    else{svg.removeAttribute('aria-valuenow');arc.style.removeProperty('stroke-dashoffset');}
   };
   update(label);return {element,update};
 }
 
 class ArchiveStatusUnavailable extends Error {}
 
-// ZIP and extraction workers publish status.json atomically in their own job directory.
+// Each worker polls its own cancellation marker and publishes status atomically.
+function sendJobCancellation(job) {
+  if(job.cancelDelivered||job.settled)return;
+  if(!job.cancelWrite){
+    job.cancelWrite=put(job.ctx,job.dir+'/cancel','cancel').then(()=>{
+      job.cancelDelivered=true;
+    }).catch(()=>{
+      // A timeout is ambiguous. Retry the same idempotent marker on the next poll.
+    }).finally(()=>{job.cancelWrite=null;});
+  }
+  return job.cancelWrite;
+}
+
 async function* archiveJobStatuses(job) {
   const ctx = job.ctx;
   const url = '/files/' + encodePath(job.dir + '/status.json');
   let receivedStatus = false;
   let startupMisses = 0;
   let consecutiveReadErrors = 0;
-  let cancelRequested = false;
 
   while (true) {
     await sleep(750);
-    if (job.cancelled && !cancelRequested) {
-      cancelRequested = true;
-      try {
-        await put(ctx, job.dir + '/cancel', 'cancel');
-      } catch {
-        // The marker may have arrived, or the worker may already have finished.
-        setStatus(job, 'Checking cancellation…', 'Waiting for the worker to confirm its outcome.');
-      }
-    }
+    if (job.cancelled) await sendJobCancellation(job);
 
     let result;
     try {
@@ -259,7 +296,7 @@ async function* archiveJobStatuses(job) {
 
 // Keep a visible indicator when Colab replaces or removes the last affected row.
 function syncProgressFallback(job){
-  const rows=job.rows||job.zipRows;
+  const rows=job.rows||job.groupRows;
   const visible=row=>row.badge?.cfzProgress?.element.getClientRects().length>0;
   const hasRow=rows?[...rows.values()].some(visible):visible(job);
   if(job.finished||hasRow||(job.ctx&&job.ctx.kernel.runtime!==job.ctx.runtime)){
@@ -269,8 +306,8 @@ function syncProgressFallback(job){
   const toolbar=document.querySelector('.file-tree-buttons');
   if(!toolbar)return;
   const label=job.phase||job.status?.label||'Deleting…';
-  if(!job.fallback)job.fallback=createProgress(label);
-  job.fallback.update(label);
+  if(!job.fallback)job.fallback=createProgress(label,()=>cancelJob(job.path,job));
+  job.fallback.update(label,null,!job.finalizing&&!job.cancelled);
   job.fallback.element.title=label;
   if(job.fallback.element.parentNode!==toolbar)toolbar.append(job.fallback.element);
 }
@@ -283,8 +320,9 @@ async function refreshJobFiles(job){
   const affected=job.plan?.map(item=>item.path)||[job.result?.archive||job.path];
   if(job.kind==='extract'&&job.result)affected.push(job.result.destination+'/');
   const parents=new Set(affected.map(path=>path.slice(0,path.lastIndexOf('/'))));
+  if(job.kind==='move')parents.add(job.path);
   for(const path of parents){
-    if(document.querySelector('colab-file-browser')?.currentTree!==tree)break;
+    if(document.querySelector('colab-file-browser')?.currentTree!==tree||job.ctx.kernel.runtime!==job.ctx.runtime)break;
     const view=[...tree.querySelectorAll?.('colab-file-view')||[]].find(v=>filePath(v)===path);
     if(view&&view!==tree.root&&view.isOpen?.())await view.refresh();
   }
@@ -301,6 +339,7 @@ async function finishRuntimeWork(job){
   const warnings=[];
   phase('Finishing…');
   addMenuItems();
+  await job.cancelWrite;
   try{await job.terminal?.close();}catch{warnings.push('The job terminal could not be closed.');}
   if(job.settled||(job.created&&!job.started)){
     try{await cleanup(job);}catch{warnings.push('Some temporary job files could not be removed.');}
@@ -315,7 +354,7 @@ async function finishRuntimeWork(job){
 // File tools operate only when requested from the sidebar.
 if (document.querySelector('meta[name="colab-folder-zip-version"]')) return;
 const marker=document.createElement('meta');
-marker.name='colab-folder-zip-version';marker.content='0.11.3';document.head.append(marker);
+marker.name='colab-folder-zip-version';marker.content='0.15.0';document.head.append(marker);
 const jobs=new Map();
 let selected=null;
 function context(){
@@ -334,9 +373,10 @@ function folderPath(view){
   return file?.isDirectory ? filePath(view) : null;
 }
 function setStatus(job,label,detail=label,error=false,progress=null){
+  if(job.cancelled&&!job.finalizing&&!job.finished&&!error){label='Cancelling…';detail=label;progress=null;}
   job.status={label,detail,error,progress};
-  if(job.zipRows){
-    for(const row of job.zipRows.values()){
+  if(job.groupRows){
+    for(const row of job.groupRows.values()){
       if(job.ctx.runtime!==job.ctx.kernel.runtime){row.badge?.remove();continue;}
       row.finished=job.finished;
       setRowStatus(row,label,detail,error,progress);
@@ -377,8 +417,8 @@ function setRowStatus(job,label,detail,error,progress){
   // Error details remain visible so failures cannot look like success.
   text.hidden=!error;
   if(busy){
-    if(!badge.cfzProgress){badge.cfzProgress=createProgress(label);badge.prepend(badge.cfzProgress.element);}
-    badge.cfzProgress.update(label,progress);
+    if(!badge.cfzProgress||badge.dataset.cfzJob!==owner.id){badge.cfzProgress?.element.remove();badge.cfzProgress=createProgress(label,()=>cancelJob(owner.path,owner));badge.prepend(badge.cfzProgress.element);}
+    badge.cfzProgress.update(label,progress,!owner.finalizing&&!owner.cancelled);
   }else if(badge.cfzProgress){badge.cfzProgress.element.remove();badge.cfzProgress=null;}
   badge.dataset.cfzJob=job.id;
   job.badge=badge;
@@ -413,7 +453,7 @@ async function run(target,download,selection=null){
   }catch(error){setStatus(target,'ZIP failed',error.message,true);return;}
   const id=crypto.randomUUID();
   const job={kind:'zip',path,ctx,view:target.view,id,dir:'/content/.colab-folder-zip-'+id,cancelled:false,terminal:null};
-  if(plan)job.zipRows=new Map(plan.map(item=>[item.path,{path:item.path,id,batch:job}]));
+  if(plan)job.groupRows=new Map(plan.map(item=>[item.path,{path:item.path,id,batch:job}]));
   if(download)job.downloadPermission=downloadPermission();
   let outcome;
   jobs.set(path,job);setStatus(job,'Zipping…');addMenuItems();
@@ -459,14 +499,19 @@ async function run(target,download,selection=null){
   }
 }
 function jobForPath(path){
-  return jobs.get(path)||[...jobs.values()].find(job=>job.zipRows?.has(path));
+  return jobs.get(path)||[...jobs.values()].find(job=>job.groupRows?.has(path)||job.rows?.has(path));
 }
-function cancelJob(path){
+function cancelJob(path,expected){
   const job=jobForPath(path);
   // Cleanup keeps the operation lock, but a completed result must not
   // accept a stale Cancel click or replace its final status.
-  if(!job||job.finished||job.finalizing)return;
-  job.cancelled=true;setStatus(job,'Cancelling…');
+  if(!job||(expected&&expected!==job)||job.finished||job.finalizing||job.cancelled)return;
+  job.cancelled=true;
+  job.transfer?.abort();
+  if(job.kind!=='move'&&job.started&&!job.settled)void sendJobCancellation(job);
+  if(job.rows){job.phase='Cancelling…';updateBatchStatuses(job);}
+  else setStatus(job,'Cancelling…');
+  syncProgressFallback(job);
 }
 async function runDelete(target){
   await runBulkDelete([{path:target.path,isDirectory:true}]);
@@ -505,8 +550,11 @@ function addMenuItems(updateSelection=true){
       ? [['bulk-download',`Download selected as ZIP (${selectionState.items.size})`],...(nativeDelete?[]:[['bulk-delete',`Delete selected items (${selectionState.items.size})`]])]
       : selected.isDirectory
       ? [['details','Folder details'],['zip','ZIP only'],['download','ZIP and download'],...(nativeDelete?[]:[['delete','Delete folder and contents']])]
-      : [...(isExtractable(selected.path)?[['extract','Extract here']]:[]),...(running==='extract'?[['cancel','Cancel extraction']]:[])];
-    if(running==='zip')actions.push(['cancel','Cancel ZIP']);
+      : isExtractable(selected.path)?[['extract','Extract here']]:[];
+    if(running&&!currentJob.cancelled){
+      const labels={move:'Cancel move',zip:'Cancel ZIP',extract:'Cancel extraction',details:'Cancel scan','bulk-delete':'Cancel deletion'};
+      actions.push(['cancel',labels[running]]);
+    }
     for(const old of menu.querySelectorAll('[data-cfz-action]'))if(!actions.some(([action])=>action===old.dataset.cfzAction))old.remove();
     for(const [action,label] of actions){
       let button=menu.querySelector(`[data-cfz-action="${action}"]`);
@@ -553,6 +601,13 @@ function addMenuItems(updateSelection=true){
       button.setAttribute('aria-disabled',String(disabled));button.classList.toggle('goog-menuitem-disabled',disabled);
     }
     syncBulkMenuActions(menu,bulk);
+    // Colab positions its menu before our extra items are added.
+    const available=Math.floor(window.innerHeight-Math.max(0,menu.getBoundingClientRect().top)-4);
+    if(available>0&&(menu.scrollHeight>available||menu.dataset.cfzScrollable!==undefined)){
+      menu.dataset.cfzScrollable='';
+      menu.style.maxHeight=available+'px';
+      menu.style.overflowY='auto';
+    }
   }
 }
 const observer=new MutationObserver(records=>{
@@ -563,7 +618,7 @@ const observer=new MutationObserver(records=>{
   // waiting for a backend request that is not producing progress callbacks.
   for(const job of jobs.values()){
     if(job.rows){if(filesChanged)updateBatchStatuses(job);}
-    else if(job.zipRows){
+    else if(job.groupRows){
       if(filesChanged&&!job.finished&&job.status){
         const {label,detail,error,progress}=job.status;setStatus(job,label,detail,error,progress);
       }
@@ -589,6 +644,7 @@ function showDetailsDialog(job){
     element.append(...children);return element;
   };
   const style=node('style');style.textContent=`
+    ${cancelIconStyle}
     :host{all:initial}*{box-sizing:border-box}
     dialog{--surface:var(--colab-primary-surface-color,#fff);--text:var(--colab-primary-text-color,#1f1f1f);--secondary:var(--colab-secondary-text-color,#444746);--divider:var(--colab-divider-color,#dadce0);--accent:var(--colab-primary-color,#0b57d0);--hover:var(--colab-highlighted-surface-color,#1f1f1f0a);width:560px;max-width:calc(100vw - 32px);max-height:calc(100dvh - 48px);margin:auto;padding:0;border:0;border-radius:4px;background:var(--surface);color:var(--text);font:14px/1.5 var(--colab-chrome-font-family,'Google Sans Text','Google Sans',Roboto,Arial,sans-serif);box-shadow:0 11px 15px -7px #0003,0 24px 38px 3px #0002,0 9px 46px 8px #0002;overflow:hidden}
     dialog[open]{display:flex;flex-direction:column}dialog::backdrop{background:#0006}
@@ -605,7 +661,7 @@ function showDetailsDialog(job){
   const metric=(label,id)=>node('div',{},node('dt',{},label),node('dd',{id}));
   const sizeMetric=node('div',{},node('dt',{},'Total file size'),node('dd',{},node('span',{id:'size'}),node('span',{id:'exact'})));
   const dialog=node('dialog',{'aria-labelledby':'title','aria-describedby':'folder-path'},
-    node('header',{},node('h2',{id:'title'},'Folder details'),node('button',{id:'close','aria-label':'Close folder details'},'×')),
+    node('header',{},node('h2',{id:'title'},'Folder details'),node('button',{id:'close','aria-label':'Cancel folder scan'},createCancelIcon())),
     node('div',{class:'content'},node('p',{class:'path',id:'folder-path'}),node('div',{class:'status-row'},node('span',{id:'scan-progress'}),node('p',{class:'status',id:'status',role:'status','aria-live':'polite',hidden:''},'Scanning folder…')),
     node('div',{id:'result',hidden:''},node('div',{id:'warning',class:'warning',hidden:''}),
       node('dl',{},sizeMetric,metric('Files','files'),metric('Subfolders','folders')),
@@ -613,13 +669,13 @@ function showDetailsDialog(job){
       node('table',{id:'largest'},node('thead',{},node('tr',{},node('th',{scope:'col'},'File · relative path'),node('th',{scope:'col'},'Size'))),node('tbody')))),node('footer',{},node('button',{id:'done'},'Cancel scan')));
   shadow.append(style,dialog);
   const get=id=>shadow.getElementById(id);
-  const progress=createProgress('Scanning folder…');get('scan-progress').append(progress.element);
+  const progress=createProgress('Scanning folder…',()=>view.close());get('scan-progress').append(progress.element);
   get('folder-path').textContent=job.path;
   const previous=job.view?.querySelector('.menu-button')||document.activeElement;
   const view={closed:false,settled:false,close(){
     if(view.closed)return;
     view.closed=true;
-    if(!view.settled&&!job.finalizing){job.cancelled=true;setStatus(job,'Cancelling scan…');}
+    if(!view.settled&&!job.finalizing){cancelJob(job.path,job);}
     dialog.close();host.remove();
     if(detailsDialog===view)detailsDialog=null;
     if(previous?.isConnected)previous.focus?.();
@@ -627,6 +683,11 @@ function showDetailsDialog(job){
     if(view.closed)return;
     get('status').textContent=`Scanning… ${result.files.toLocaleString()} files · ${result.folders.toLocaleString()} subfolders found`;
     progress.update(get('status').textContent);
+  },finishing(){
+    if(view.closed)return;
+    progress.update('Finishing…',null,false);
+    get('close').textContent='×';get('close').setAttribute('aria-label','Close folder details');
+    get('done').textContent='Close';
   },error(message){
     view.settled=true;if(view.closed)return;
     get('scan-progress').hidden=true;progress.element.remove();
@@ -675,18 +736,7 @@ async function runDetails(target){
     if(job.cancelled){job.settled=true;return;}
     job.terminal.send(`python3 ${quote(job.dir+'/folder_details.py')} ${quote(path)} ${quote(job.dir)}\n`);
     job.started=true;
-    let misses=0,cancelSent=false;
-    while(true){
-      await sleep(500);
-      if(job.cancelled&&!cancelSent){await put(ctx,job.dir+'/cancel','cancel');cancelSent=true;}
-      let response;
-      try{response=await request(ctx,'/files/'+encodePath(job.dir+'/status.json')+'?t='+Date.now());}
-      catch(error){
-        if(error.status===404&&++misses<30)continue;
-        if(error.status===404)throw new Error('The scan did not start. This runtime needs Python 3.8 or later.');
-        throw error;
-      }
-      const result=await response.json();
+    for await(const result of archiveJobStatuses(job)){
       if(result.state==='cancelled'){job.cancelled=true;job.settled=true;break;}
       if(result.state==='error'){job.settled=true;throw new Error(result.error||'Folder scan failed.');}
       validateDetails(result,path);
@@ -700,6 +750,7 @@ async function runDetails(target){
   }catch(error){
     failure=error.message||'The connection to Colab was lost.';
   }finally{
+    view.finishing();
     const warning=await finishRuntimeWork(job);
     const detail=failure||(job.cancelled?'Scan cancelled.':job.path);
     finishStatus(job,failure?'Details failed':job.cancelled?'Scan cancelled':'Details ready',detail,Boolean(failure),warning);
@@ -828,8 +879,12 @@ async function downloadArchive(job){
   });
 }
 async function managedDownload(job){
-  const response=await request(job.ctx,'/files/'+encodePath(job.result.archive));
-  const blob=await response.blob();
+  job.transfer=new AbortController();
+  let blob;
+  try{
+    const response=await request(job.ctx,'/files/'+encodePath(job.result.archive),'GET',undefined,job.transfer.signal);
+    blob=await response.blob();
+  }finally{job.transfer=null;}
   if(job.cancelled)throw new Error('Cancelled.');
   const url=URL.createObjectURL(blob);
   try{
@@ -857,7 +912,7 @@ var selectionState={items:new Map(),runtime:null,busy:false,message:'',error:fal
 const selectionPlatform=()=>navigator.userAgentData?.platform||navigator.platform||'';
 const selectionModifier=event=>/Mac|iPhone|iPad|iPod/i.test(selectionPlatform())?event.metaKey&&!event.ctrlKey:event.ctrlKey&&!event.metaKey;
 const selectionStyle=document.createElement('style');
-selectionStyle.textContent='colab-file-view > .file-title-row[data-cfz-selected]{background-color:var(--colab-highlighted-surface-color,rgba(128,128,128,.12))!important}[data-cfz-bulk-hidden]{display:none!important}';
+selectionStyle.textContent='colab-file-view > .file-title-row[data-cfz-selected]{background-color:var(--colab-highlighted-surface-color,rgba(128,128,128,.12))!important}[data-cfz-bulk-hidden]{display:none!important}[data-cfz-drop-target]{outline:2px solid var(--colab-primary-color,#1a73e8);outline-offset:-2px}';
 document.head.append(selectionStyle);
 function selectionMutations(records){
   if(!selectionState)return;
@@ -933,9 +988,11 @@ function selectionPointer(event){
   if(!event.isTrusted||event.button!==0)return;
   const row=selectionRow(event);if(!row)return;
   if(selectionModifier(event)){
-    // Capture before Colab's row handlers: selecting must not expand folders,
-    // open files, start a drag, or clear the other selected rows.
-    event.preventDefault();event.stopImmediatePropagation();
+    // Keep native row handlers out of modifier-click selection. A press on an
+    // already selected group member may still begin a browser drag.
+    const dragPress=(event.type==='pointerdown'||event.type==='mousedown')&&hasBulkSelection(filePath(row.closest('colab-file-view')));
+    if(!dragPress)event.preventDefault();
+    event.stopImmediatePropagation();
     if(event.type==='click'){
       setSelection(row.closest('colab-file-view'),'toggle');
       if(!row.hasAttribute('tabindex'))row.tabIndex=-1;
@@ -956,7 +1013,7 @@ document.addEventListener('click',event=>{
   if(!event.isTrusted||event.button!==0)return;
   const path=event.composedPath();
   // A menu action belongs to the selection; preserve its target snapshot.
-  if(path.some(node=>node?.matches?.('[role="menu"]')))return;
+  if(path.some(node=>node?.matches?.('[role="menu"],[data-cfz-progress]')))return;
   const row=path.find(node=>node?.classList?.contains('file-title-row'));
   if(!row||!selectionState.items.has(filePath(row.closest('colab-file-view')))){
     clearSelection();addMenuItems(false);
@@ -978,7 +1035,14 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Escape'){event.preventDefault();event.stopImmediatePropagation();clearSelection();}
   if(deleting){
     if(!selectionState.items.size)return;
-    event.preventDefault();event.stopImmediatePropagation();void runBulkDelete();
+    event.preventDefault();event.stopImmediatePropagation();
+    // Discard a previous runtime's selection before resolving the focused row.
+    refreshSelection();
+    if(!selectionState.items.size)return;
+    // Keyboard navigation can move focus without selecting the new row.
+    const view=row.closest('colab-file-view'),path=filePath(view);
+    if(!selectionState.items.has(path))setSelection(view,'only');
+    if(selectionState.items.has(path))void runBulkDelete();
   }
 },true);
 function hasBulkSelection(path){return selectionState.items.size>1&&selectionState.items.has(path);}
@@ -1138,28 +1202,22 @@ async function runBulkDelete(explicitTargets=null){
     await put(ctx,job.dir+'/delete_folder.py',deleteSource);
     await put(ctx,job.dir+'/args.json',JSON.stringify(plan));
     assertRuntime(ctx);
+    if(job.cancelled){summary='Deletion cancelled before any items were removed.';return;}
     job.terminal.send(`python3 -B ${quote(job.dir+'/delete_folder.py')} --batch ${quote(job.dir+'/args.json')} ${quote(job.dir)}\n`);job.started=true;
-    let misses=0;
-    while(true){
-      await sleep(500);
-      let response;
-      try{response=await request(ctx,'/files/'+encodePath(job.dir+'/status.json')+'?t='+Date.now());}
-      catch(error){
-        if(error.status===404&&++misses<30)continue;
-        throw error;
-      }
-      const result=await response.json();
+    for await(const result of archiveJobStatuses(job)){
       if(result.state==='error'){job.settled=true;throw new Error(result.error||'Deletion failed.');}
       validateDeletionStatus(result,plan);
       if(result.completed<job.results.length)throw new Error('Deletion status moved backwards.');
       job.results=result.results;
       for(const item of result.results)if(item.deleted)forgetDeletedSelection(item.path);
       updateBatchStatuses(job);
+      if(result.state==='cancelled'){job.backendCancelled=true;job.settled=true;break;}
       if(result.state==='complete'){job.settled=true;break;}
       selectionMessage(`Deleting ${result.completed} of ${plan.length}…`);
     }
     const failed=job.results.filter(item=>!item.deleted),deleted=job.results.length-failed.length;
     summary=`${deleted} item${deleted===1?'':'s'} deleted.`+(failed.length?` ${failed.length} failed.\n`+failed.map(item=>item.path+': '+item.error+(item.partial?' Some contents may already be deleted.':'')).join('\n'):'');
+    if(job.backendCancelled)summary='Deletion stopped. '+summary;
     failedTarget=failed[0];
   }catch(error){
     const deleted=job.results.filter(item=>item.deleted).length;
@@ -1180,6 +1238,126 @@ async function runBulkDelete(explicitTargets=null){
 }
 refreshSelection();
 
+// Only an internal drag of an existing multi-selection belongs to Colab Extras.
+const groupDragType = 'application/x-colab-extras-file-selection';
+let groupDrag = null;
+let moveHover = null;
+
+function markMoveTarget(view) {
+  const row = view?.querySelector(':scope > .file-title-row') || null;
+  if (moveHover === row) return;
+  moveHover?.removeAttribute('data-cfz-drop-target');
+  row?.setAttribute('data-cfz-drop-target', '');
+  moveHover = row;
+}
+
+function clearGroupDrag() {
+  groupDrag = null;
+  markMoveTarget(null);
+}
+
+document.addEventListener('dragstart', event => {
+  if (!event.isTrusted) return;
+  clearGroupDrag();
+  const view = event.target.closest?.('colab-file-browser colab-file-view');
+  if (!view || !hasBulkSelection(filePath(view)) || !event.dataTransfer) return;
+  if (event.target !== view && !event.target.matches('.file-title-row')) return;
+  event.stopImmediatePropagation();
+  try {
+    const ctx = context();
+    if (jobs.size || selectionState.runtime !== ctx.runtime) { event.preventDefault(); return; }
+    const plan = planSelection([...selectionState.items.values()]);
+    if (plan.length < 2) { event.preventDefault(); return; }
+    event.dataTransfer.setData(groupDragType, 'move');
+    event.dataTransfer.effectAllowed = 'move';
+    groupDrag = {ctx, plan, sourcePath: filePath(view)};
+  } catch { event.preventDefault(); }
+}, true);
+
+function moveDestination(event, drag) {
+  const view = event.target.closest?.('colab-file-browser colab-file-view');
+  const path = folderPath(view);
+  if (!path || jobs.size || drag.ctx.kernel.runtime !== drag.ctx.runtime) return null;
+  if (path.split('/').some(part => part === '..' || part === '.' || part.startsWith('.colab-folder-zip-'))) return null;
+  if (path === drag.sourcePath || drag.plan.some(item => path.startsWith(item.path + '/'))) return null;
+  return view;
+}
+
+for (const type of ['dragenter', 'dragover', 'drop']) {
+  document.addEventListener(type, event => {
+    if (!event.isTrusted || !groupDrag || !event.dataTransfer?.types.includes(groupDragType)) return;
+    const drag = groupDrag;
+    const target = moveDestination(event, drag);
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.dataTransfer.dropEffect = target ? 'move' : 'none';
+    if (type === 'drop') {
+      clearGroupDrag();
+      if (target) void moveSelection(drag, folderPath(target));
+    } else markMoveTarget(target);
+  }, true);
+}
+document.addEventListener('dragleave', event => {
+  if (groupDrag && moveHover?.contains(event.target) && !moveHover.contains(event.relatedTarget)) markMoveTarget(null);
+}, true);
+document.addEventListener('dragend', clearGroupDrag, true);
+window.addEventListener('pagehide', clearGroupDrag);
+
+async function moveSelection({ctx, plan}, destination) {
+  const prefix = destination === '/' ? '/' : destination + '/';
+  const moves = plan.map(item => ({...item, name: item.path.slice(item.path.lastIndexOf('/') + 1)}))
+    .filter(item => item.path !== destination && prefix + item.name !== item.path);
+  if (!moves.length || jobs.size) return;
+  const job = {id: crypto.randomUUID(), kind: 'move', ctx, path: destination, plan: moves};
+  job.groupRows = new Map([...moves.map(item => item.path), destination].map(path =>
+    [path, {id: job.id, path, batch: job}]));
+  let moved = 0, failure = '';
+  jobs.set(destination, job);
+  setStatus(job, 'Checking destination…');
+  try {
+    // Check the whole batch before moving anything. The Contents rename also
+    // reports a conflict if a name becomes occupied after this listing.
+    const listing = await (await request(ctx, '/api/contents/' + encodePath(destination) + '?content=1')).json();
+    if (listing.type !== 'directory' || !Array.isArray(listing.content)) throw new Error('The destination folder is unavailable.');
+    const names = new Set(listing.content.map(item => item.name));
+    for (const {name} of moves) {
+      if (names.has(name)) throw new Error('Name conflict in ' + destination + ': ' + name + '.');
+      names.add(name);
+    }
+    for (const item of moves) {
+      if (job.cancelled) break;
+      const url = '/api/contents/' + encodePath(item.path);
+      const source = await (await request(ctx, url + '?content=0')).json();
+      if (!['file', 'notebook', 'directory'].includes(source.type) || (source.type === 'directory') !== item.isDirectory) {
+        throw new Error('The selected item changed: ' + item.path + '.');
+      }
+      if (job.cancelled) break;
+      setStatus(job, 'Moving ' + (moved + 1) + ' of ' + moves.length + '…', item.path, false, moved / moves.length);
+      job.started = true;
+      try {
+        await request(ctx, url, 'PATCH', {path: (prefix + item.name).slice(1)});
+      } catch (error) {
+        if (error.status === 409) throw new Error('Name conflict in ' + destination + ': ' + item.name + '.');
+        if (!error.status || error.status === 408 || error.status >= 500) {
+          throw new Error('Could not confirm the move of ' + item.name + '. Check both folders before retrying.');
+        }
+        throw error;
+      }
+      moved++;
+      if (selectionState.runtime === ctx.runtime) selectionState.items.delete(item.path);
+    }
+  } catch (error) {
+    failure = error.message || 'Could not complete the move.';
+  } finally {
+    const warning = await finishRuntimeWork(job);
+    finishStatus(job, 'Moved', destination);
+    if (ctx.kernel.runtime === ctx.runtime && (failure || warning || (job.cancelled && moved && moved < moves.length))) {
+      const detail = ['Confirmed ' + moved + ' of ' + moves.length + ' moved.', failure, warning].filter(Boolean).join(' ');
+      setStatus({path: destination, finished: true}, job.cancelled ? 'Move cancelled' : 'Move stopped', detail, true);
+    }
+  }
+}
+
 // A shortcut based on the current Files location only; no navigation history.
 let contentShortcut=null;
 function contentNavigation(){
@@ -1196,7 +1374,7 @@ function syncContentShortcut(){
   const location=contentNavigation();
   // Discard callbacks belonging to a replaced tree/runtime or a newer navigation.
   if(contentShortcut&&(!sameContentNavigation(contentShortcut,location)||
-      (contentShortcut.busy&&location.path!=='content'))){
+      (contentShortcut.busy&&location.path!==(contentShortcut.cancelled?contentShortcut.previous.replace(/^\/+|\/+$/g,''):'content')))){
     contentShortcut.element.remove();contentShortcut=null;
   }
   const inContent=location&&(location.path==='content'||location.path.startsWith('content/'));
@@ -1224,18 +1402,34 @@ function syncContentShortcut(){
 async function returnToContent(shortcut){
   if(contentShortcut!==shortcut||shortcut.busy||!sameContentNavigation(shortcut,contentNavigation()))return;
   const previous=shortcut.files.rootPath;
+  shortcut.previous=previous;shortcut.cancelled=false;
   shortcut.busy=true;shortcut.button.disabled=true;shortcut.button.setAttribute('aria-busy','true');
   shortcut.label.textContent='Opening /content…';shortcut.error.hidden=true;shortcut.error.textContent='';
+  const ring=createProgress('Opening /content…',()=>{
+    if(contentShortcut!==shortcut||!sameContentNavigation(shortcut,contentNavigation())||
+        shortcut.files.rootPath!=='content'||shortcut.cancelled)return;
+    shortcut.cancelled=true;shortcut.files.rootPath=previous;
+    shortcut.label.textContent='Restoring folder…';ring.update('Restoring folder…',null,false);
+  });
+  shortcut.element.insertBefore(ring.element,shortcut.error);
   clearSelection();selected=null;
   // Match Colab's native parent-row navigation, including its awaitable refresh.
   shortcut.files.rootPath='content';
-  try{await shortcut.tree.refresh();}
+  try{
+    try{await shortcut.tree.refresh();}
+    catch(error){if(!shortcut.cancelled)throw error;}
+    // Reconcile the original location after the native refresh settles.
+    if(shortcut.cancelled&&contentShortcut===shortcut&&sameContentNavigation(shortcut,contentNavigation())&&shortcut.files.rootPath===previous){
+      await shortcut.tree.refresh();
+    }
+  }
   catch(error){
-    if(contentShortcut===shortcut&&sameContentNavigation(shortcut,contentNavigation())&&shortcut.files.rootPath==='content'){
+    if(contentShortcut===shortcut&&sameContentNavigation(shortcut,contentNavigation())&&shortcut.files.rootPath===(shortcut.cancelled?previous:'content')){
       shortcut.files.rootPath=previous;
-      shortcut.error.textContent='Could not open /content: '+(error?.message||'Refresh Files and try again.');shortcut.error.hidden=false;
+      shortcut.error.textContent=(shortcut.cancelled?'Could not refresh the original folder: ':'Could not open /content: ')+(error?.message||'Refresh Files and try again.');shortcut.error.hidden=false;
     }
   }finally{
+    ring.element.remove();
     if(contentShortcut===shortcut){
       shortcut.busy=false;shortcut.button.disabled=false;shortcut.button.removeAttribute('aria-busy');
       shortcut.label.textContent='Back to /content';syncContentShortcut();

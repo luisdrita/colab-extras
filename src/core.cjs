@@ -59,9 +59,9 @@ const quote = text => "'" + text.replaceAll("'", "'\"'\"'") + "'";
 function assertRuntime(ctx) {
   if (ctx.kernel.runtime !== ctx.runtime) throw new Error('The runtime changed. Reconnect and try again.');
 }
-async function request(ctx, path, method = 'GET', body) {
+async function request(ctx, path, method = 'GET', body, signal) {
   assertRuntime(ctx);
-  const opts = {method, headers: new Headers({'Content-Type':'application/json'}), signal: AbortSignal.timeout(30000)};
+  const opts = {method, headers: new Headers({'Content-Type':'application/json'}), signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)};
   if (body !== undefined) opts.body = JSON.stringify(body);
   const response = await ctx.xhr.fetch(path, opts);
   if (!response.ok) {
@@ -152,7 +152,7 @@ function planSelection(items) {
   });
 }
 function validateDeletionStatus(result, plan) {
-  if (!result || !['deleting','complete'].includes(result.state) || result.total !== plan.length ||
+  if (!result || !['deleting','complete','cancelled'].includes(result.state) || result.total !== plan.length ||
       !Array.isArray(result.results) || result.completed !== result.results.length || result.completed > plan.length ||
       (result.state === 'complete' && result.completed !== plan.length) ||
       !result.results.every((item, index) => item?.path === plan[index].path && typeof item.deleted === 'boolean' &&

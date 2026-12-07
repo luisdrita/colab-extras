@@ -3,7 +3,7 @@ var selectionState={items:new Map(),runtime:null,busy:false,message:'',error:fal
 const selectionPlatform=()=>navigator.userAgentData?.platform||navigator.platform||'';
 const selectionModifier=event=>/Mac|iPhone|iPad|iPod/i.test(selectionPlatform())?event.metaKey&&!event.ctrlKey:event.ctrlKey&&!event.metaKey;
 const selectionStyle=document.createElement('style');
-selectionStyle.textContent='colab-file-view > .file-title-row[data-cfz-selected]{background-color:var(--colab-highlighted-surface-color,rgba(128,128,128,.12))!important}[data-cfz-bulk-hidden]{display:none!important}';
+selectionStyle.textContent='colab-file-view > .file-title-row[data-cfz-selected]{background-color:var(--colab-highlighted-surface-color,rgba(128,128,128,.12))!important}[data-cfz-bulk-hidden]{display:none!important}[data-cfz-drop-target]{outline:2px solid var(--colab-primary-color,#1a73e8);outline-offset:-2px}';
 document.head.append(selectionStyle);
 function selectionMutations(records){
   if(!selectionState)return;
@@ -79,9 +79,11 @@ function selectionPointer(event){
   if(!event.isTrusted||event.button!==0)return;
   const row=selectionRow(event);if(!row)return;
   if(selectionModifier(event)){
-    // Capture before Colab's row handlers: selecting must not expand folders,
-    // open files, start a drag, or clear the other selected rows.
-    event.preventDefault();event.stopImmediatePropagation();
+    // Keep native row handlers out of modifier-click selection. A press on an
+    // already selected group member may still begin a browser drag.
+    const dragPress=(event.type==='pointerdown'||event.type==='mousedown')&&hasBulkSelection(filePath(row.closest('colab-file-view')));
+    if(!dragPress)event.preventDefault();
+    event.stopImmediatePropagation();
     if(event.type==='click'){
       setSelection(row.closest('colab-file-view'),'toggle');
       if(!row.hasAttribute('tabindex'))row.tabIndex=-1;
@@ -102,7 +104,7 @@ document.addEventListener('click',event=>{
   if(!event.isTrusted||event.button!==0)return;
   const path=event.composedPath();
   // A menu action belongs to the selection; preserve its target snapshot.
-  if(path.some(node=>node?.matches?.('[role="menu"]')))return;
+  if(path.some(node=>node?.matches?.('[role="menu"],[data-cfz-progress]')))return;
   const row=path.find(node=>node?.classList?.contains('file-title-row'));
   if(!row||!selectionState.items.has(filePath(row.closest('colab-file-view')))){
     clearSelection();addMenuItems(false);
@@ -124,7 +126,14 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Escape'){event.preventDefault();event.stopImmediatePropagation();clearSelection();}
   if(deleting){
     if(!selectionState.items.size)return;
-    event.preventDefault();event.stopImmediatePropagation();void runBulkDelete();
+    event.preventDefault();event.stopImmediatePropagation();
+    // Discard a previous runtime's selection before resolving the focused row.
+    refreshSelection();
+    if(!selectionState.items.size)return;
+    // Keyboard navigation can move focus without selecting the new row.
+    const view=row.closest('colab-file-view'),path=filePath(view);
+    if(!selectionState.items.has(path))setSelection(view,'only');
+    if(selectionState.items.has(path))void runBulkDelete();
   }
 },true);
 function hasBulkSelection(path){return selectionState.items.size>1&&selectionState.items.has(path);}
@@ -284,28 +293,22 @@ async function runBulkDelete(explicitTargets=null){
     await put(ctx,job.dir+'/delete_folder.py',deleteSource);
     await put(ctx,job.dir+'/args.json',JSON.stringify(plan));
     assertRuntime(ctx);
+    if(job.cancelled){summary='Deletion cancelled before any items were removed.';return;}
     job.terminal.send(`python3 -B ${quote(job.dir+'/delete_folder.py')} --batch ${quote(job.dir+'/args.json')} ${quote(job.dir)}\n`);job.started=true;
-    let misses=0;
-    while(true){
-      await sleep(500);
-      let response;
-      try{response=await request(ctx,'/files/'+encodePath(job.dir+'/status.json')+'?t='+Date.now());}
-      catch(error){
-        if(error.status===404&&++misses<30)continue;
-        throw error;
-      }
-      const result=await response.json();
+    for await(const result of archiveJobStatuses(job)){
       if(result.state==='error'){job.settled=true;throw new Error(result.error||'Deletion failed.');}
       validateDeletionStatus(result,plan);
       if(result.completed<job.results.length)throw new Error('Deletion status moved backwards.');
       job.results=result.results;
       for(const item of result.results)if(item.deleted)forgetDeletedSelection(item.path);
       updateBatchStatuses(job);
+      if(result.state==='cancelled'){job.backendCancelled=true;job.settled=true;break;}
       if(result.state==='complete'){job.settled=true;break;}
       selectionMessage(`Deleting ${result.completed} of ${plan.length}…`);
     }
     const failed=job.results.filter(item=>!item.deleted),deleted=job.results.length-failed.length;
     summary=`${deleted} item${deleted===1?'':'s'} deleted.`+(failed.length?` ${failed.length} failed.\n`+failed.map(item=>item.path+': '+item.error+(item.partial?' Some contents may already be deleted.':'')).join('\n'):'');
+    if(job.backendCancelled)summary='Deletion stopped. '+summary;
     failedTarget=failed[0];
   }catch(error){
     const deleted=job.results.filter(item=>item.deleted).length;

@@ -4,18 +4,18 @@
 <style>
 body{width:340px;margin:0;padding:20px;font:14px/1.5 system-ui;color:#203548;background:#fff}
 header{display:flex;align-items:center;gap:12px}h1{font-size:21px;margin:0}small{color:#647583}
-button{display:block;margin:8px 0;padding:7px 12px;border:1px solid #dadce0;border-radius:8px;background:#fff;color:#1967d2;cursor:pointer}
+button:not([hidden]){display:block;margin:8px 0;padding:7px 12px;border:1px solid #dadce0;border-radius:8px;background:#fff;color:#1967d2;cursor:pointer}
 #downloads{max-height:260px;overflow:auto}p{overflow-wrap:anywhere}
 </style>
-<header><img src="icons/icon-128.png" width="48" height="48" alt=""><div><h1>Colab Extras</h1><small>Version 0.11.3</small></div></header>
-<p>Right-click a file or folder in Colab’s Files sidebar to inspect folders, create ZIPs, extract archives, or delete files and folders. Command-click (Mac) or Ctrl-click (Windows/Linux) to select multiple files and folders. Right-click a selected row and choose <b>Download selected as ZIP</b> or <b>Delete selected items</b>. Deletion starts immediately; affected rows show loading circles.</p>
+<header><img src="icons/icon-128.png" width="48" height="48" alt=""><div><h1>Colab Extras</h1><small>Version 0.15.0</small></div></header>
+<p>Right-click a file or folder in Colab’s Files sidebar to inspect folders, create ZIPs, extract archives, or delete files and folders. Command-click (Mac) or Ctrl-click (Windows/Linux) to select multiple files and folders. Drag any selected row onto a folder to move the group. Right-click a selected row and choose <b>Download selected as ZIP</b> or <b>Delete selected items</b>. Hover over a working row and click the cancel icon on its loading circle to cancel the action for every selected item.</p>
 <p><b>ZIP and download is always active.</b> Click it to create the ZIP and start downloading automatically.</p>
-<p>Extract here puts the contents in a folder named after the archive. If the name is taken, the folder gets a number.</p>
+<p><b>Extract here</b> unpacks the archive into a folder with the same name. If the name is taken, the folder gets a number.</p>
 <h2>Settings for this Colab tab</h2>
 <label><input type="checkbox" data-preference="overwrite" disabled> Allow extraction to replace files inside the archive-named folder</label>
 <p id="preferences-status" role="status"></p>
 <h2>Local downloads</h2>
-<button id="enable-downloads">Enable optional download tracking</button>
+<button id="enable-downloads" hidden>Enable optional download tracking</button>
 <p id="status" role="status"></p><div id="downloads"></div>
 <p><small>Tracking adds cancellation and local-copy management. ZIP and download also works without it. Deleting a local copy is permanent. Refresh Colab after updating.</small></p>
 <a href="privacy.html" target="_blank" rel="noopener">Privacy policy</a>

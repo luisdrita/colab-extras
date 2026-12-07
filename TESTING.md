@@ -1,3 +1,64 @@
+# Version 0.15.0 — 7 December 2026
+
+- Loaded the unpacked release into Chrome, opened Google’s public Welcome to Colab notebook and connected its native Files sidebar to a temporary local Jupyter Contents server for the test. Dragging the second selected file moved both files exactly once. The destination was already expanded and selected. The new rows appeared in it, the original bytes matched, and the unselected sibling stayed in place.
+- In the same notebook, a colliding filename left both sources and the existing destination file intact. A mixed file and folder drag moved the folder together with its nested contents.
+- The browser move suite covers holding the selection modifier through the drag, duplicate basenames, items already in the destination, invalid drops, cancellation between moves, a lost response, runtime changes, ordinary native drags and progress through the final sidebar refresh.
+- The 73 JavaScript and 103 Python tests passed, alongside the Chrome move, selection, navigation, cancellation, completion, export and popup suites.
+
+# Version 0.14.4 — 2 December 2026
+
+- Reproduced a stale keyboard deletion target with disposable files. Mac Command-Backspace and Windows-style Delete now act on the focused row when focus leaves the selection. The regression also checks that moving to a protected root or changing runtimes causes no deletion.
+- Export regressions cover repeated heading names, links to Colab cells and named anchors, raw XML and base64 SVG attachments, corrupt PNGs and carriage-return progress logs. Reopened the standalone HTML offline and checked Markdown links against the ZIP entries. The four-page PDF fixture had four working internal destinations and retained the final progress line.
+- The popup test uses separate disposable Chrome profiles for optional download tracking off and on. It verifies permission-button visibility, an actual tracked ZIP appearing in the open list, final file bytes, and cancellation and confirmation of a local-copy removal.
+- All 73 JavaScript and 103 Python tests passed, along with all six browser suites (selection, navigation, cancellation, completion, notebook export and popup). Syntax checks covered all packaged JavaScript and every manifest entry was present.
+- Tested the packaged build on Google’s public 21-cell Welcome to Colab notebook. PDF, HTML and Markdown downloaded in the notebook tab. Arrow keys and Enter also activated Markdown and both native download commands. Reopened HTML offline, checked the README’s three figure references, and inspected all five PDF pages. Verified the extraction preference persisted after a notebook reload.
+- File changes ran against disposable local workers. Group ZIP and extraction each recovered after a dropped completion response without starting another worker. A real Colab file row using a local worker confirmed that hover cancellation rolled back extraction and a subsequent extraction succeeded. The public notebook toolbar placement check used Colab’s native file tree with a test listing. Windows modifier semantics were exercised on the Mac host.
+
+# Version 0.14.3 — 2 December 2026
+
+- The packaged extension downloaded PDF, self-contained HTML and Markdown ZIP from Google’s public Welcome to Colab notebook. For the toolbar placement check, the signed-out notebook’s native file tree used a test file-list provider. In all three exports the 20 px circle was vertically centred 10 px after the fourth icon. The circle disappeared at download handoff and the bottom-right export notice was absent.
+- With Files closed, the HTML export finished without opening the sidebar. With Files open and the runtime disconnected, the Markdown export displayed its circle in the Files pane while the toolbar was unavailable.
+- The controlled browser suite exercised overlapping exports, duplicate clicks, toolbar replacement, closing and reopening Files, hover and keyboard cancellation, retry, and failure details on the originating download command. The 73 JavaScript and 103 Python unit tests passed.
+
+# Version 0.14.2 — 2 December 2026
+
+- In a clean Chrome profile, each File → Download command in Google’s 21-cell Welcome to Colab notebook produced one browser download on the notebook tab. The packaged extension opened no additional tabs, windows or print dialog. Verified three local images in the Markdown ZIP, four expandable code cells in the standalone HTML, and the rendered, searchable five-page PDF.
+- The isolated browser suite checks direct downloads, offline HTML, Markdown image links, duplicate clicks during a pending export, cancellation followed by retry, and an in-page error for an unavailable notebook. The PDF fixture retained all 135 log lines across four pages, with math, tables and static figures checked visually.
+- The 73 JavaScript and 103 Python unit tests passed.
+
+# Version 0.14.1 — 2 December 2026
+
+- Loaded the packaged extension into a clean Chrome profile and opened File → Download in Google’s 21-cell Welcome to Colab notebook. Reopening the submenu showed one entry per export. Mouse activation opened the HTML and PDF previews. Keyboard navigation and Enter opened the Markdown preview.
+- Saved the HTML, reopened it offline, decoded all three embedded figures, and verified the three relative figure links in the downloaded Markdown ZIP. The PDF preview contained all 21 cells. The two original Colab menu commands still saved the native notebook and Python script. The extension popup contained no export buttons.
+- The controlled browser export suite, 74 JavaScript tests and 103 Python tests passed.
+
+# Version 0.14.0 — 2 December 2026
+
+- Exported Google’s 21-cell **Welcome to Colab** notebook through the popup with a disconnected runtime. Opened the downloaded HTML offline, decoded its three embedded images and expanded a code cell. The Markdown ZIP contains `README.md` and three figures with relative paths.
+- `tests/browser-notebook-pdf.cjs` covers the PDF flow and both portable exports. It opens HTML offline with equations and native code disclosures, downloads and reads back the ZIP, and checks relative image paths, duplicate figures, a linked image, an unavailable image, and a code cell containing backticks.
+
+# Version 0.13.0 — 2 December 2026
+
+- Loaded the unpacked extension into a clean Chrome profile and opened Google's public **Welcome to Colab** notebook with the runtime disconnected. The extension popup opened the preview with all 21 cells. Chrome's Save as PDF destination wrote a five-page PDF with three embedded images, including the Matplotlib plot. Read back the first and last notebook sections, numeric cell outputs, and visually inspected the pages.
+- `node tests/browser-notebook-pdf.cjs` exercises the installed popup, content scripts and print preview against a controlled notebook in Chromium. It checks inline/display math, Markdown tables, HTML tables, attachment and output figures, literal code, tracebacks, widget fallbacks, a cell spanning several transfer chunks, a long log across pages and a missing notebook. Set `PLAYWRIGHT_MODULE` to a Playwright installation if needed. Pass a directory argument to keep the fixture PDF.
+- The existing 73 JavaScript and 103 Python tests passed.
+
+# Version 0.12.2 — 1 December 2026
+
+- On a public Colab notebook page, the installed extension's cancel control matched the native download control's `md-icon` glyph, Google Symbols font, dimensions and theme colour. A click on the hovered extraction row stopped the bundled Python worker on a local test filesystem. A second **Extract here** unpacked both files.
+- The browser checks cover row hover, keyboard focus, individual and grouped actions, toolbar fallback and cleanup. Opening a ZIP's menu starts no worker and offers **Extract here**. Run `tests/browser-cancel.cjs` against the local sidebar harness.
+
+# Version 0.12.1 — 1 December 2026
+
+- The ZIP disclosure appears in the Files row. The browser suite covers pointer and keyboard expansion, multiple open ZIPs, nested and empty folders, selective extraction, row replacement, cancellation during indexing, retry after failure, and runtime changes.
+- The installed build was exercised in a local Chrome fixture and on a public Colab notebook page using Colab’s own file-row component, a temporary ZIP row and the bundled Python worker on a local filesystem. The archive contained a 2 GiB weights file. Expanding the ZIP read only its index. Extracting the CSV and then its folder opened only the requested members. The second extraction used a numbered destination.
+
+# Version 0.12.0 — 1 December 2026
+
+- Chrome for Testing loaded the unpacked extension against a local Colab sidebar fixture connected to the bundled Python worker. A ZIP held a 2 GiB weights file and two log files. The preview opened zero payloads. Extracting the CSV opened only that CSV. Extracting its folder on the second run opened both logs, created a numbered destination, and left the weights untouched.
+- The browser suites exercised the × control by mouse and keyboard, cancellation from the second selected row, cancellation of a pending navigation, and the operation lock through cleanup and sidebar refresh. Run `tests/browser-zip-preview.cjs` against the local harness described in the README.
+- All 105 Python and 73 JavaScript tests passed, including cancellation inside a recursive deletion, preservation of queued files, retrying an unacknowledged cancellation and aborting a managed download during transfer.
+
 # Version 0.11.3 — 21 November 2026
 
 - In a hosted Colab notebook running the installed 0.11.3 release, nine checks deliberately held either temporary-file cleanup or the Files refresh across **Extract here**, **Download selected as ZIP**, **Delete selected items**, **Folder details** and **ZIP only**. The rings remained visible during each hold. Collapsing the active row's parent moved its ring to the Files toolbar. Expanding the folder returned the ring to the row.

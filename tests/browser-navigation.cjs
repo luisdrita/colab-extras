@@ -71,6 +71,15 @@ const fs=require('node:fs');
   await shortcut.waitFor({state:'detached'});assert.equal(await rootPath(),'content');
   console.log('PASS delayed refresh keeps feedback visible and prevents duplicate requests');
 
+  await navigate('tmp');await button.waitFor();
+  await page.evaluate(()=>navigationTest.mode='slow');await button.click();
+  await page.waitForFunction(()=>navigationTest.pending.length===1);
+  await shortcut.getByRole('button',{name:'Cancel action'}).click();
+  assert.equal(await rootPath(),'tmp');
+  await page.evaluate(()=>{navigationTest.mode='normal';navigationTest.pending.shift().resolve();});
+  await button.waitFor();assert.equal(await rootPath(),'tmp');
+  console.log('PASS cancelling pending navigation restores the original folder');
+
   await navigate('tmp');await button.waitFor();await page.evaluate(()=>navigationTest.mode='error');
   await button.click();await page.getByRole('status').filter({hasText:'Connection lost'}).waitFor();
   assert.equal(await rootPath(),'tmp');assert.equal(await button.isEnabled(),true);

@@ -114,3 +114,16 @@ test('startup misses and recovered progress each leave room to recheck a later w
   assert.equal(events.filter(e=>e.type==='send').length,1);
   assert.ok(events.some(e=>e.type==='cleanup'));
 });
+
+test('a lost cancellation write is retried against the same active worker',async()=>{
+  const path='/content/results/data.zip',destination='/content/results/data';
+  const statuses=[
+    {state:'checking',path,destination,files:0,folders:0,done:0,total:0},
+    {state:'cancelled',path,destination,partial:false,error:'Extraction cancelled'}
+  ];
+  const {events}=await run({cancel:true,cancelTimeout:true,statuses});
+  const markers=events.filter(e=>e.type==='put'&&e.path.endsWith('/cancel')).map(e=>e.path);
+  assert.equal(markers.length,2);assert.equal(markers[0],markers[1]);
+  assert.equal(events.filter(e=>e.type==='send').length,1);
+  assert.equal(events.find(e=>e.type==='finish').label,'Extraction cancelled');
+});

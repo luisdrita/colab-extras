@@ -1,12 +1,14 @@
 # Colab Extras — Privacy policy
 
-Effective 21 November 2026 · Extension version 0.11.3
+Effective 7 December 2026 · Extension version 0.15.0
 
 Colab Extras provides file tools in Google Colab. It does not send your files, notebook contents, or operation data to the developer or an external file-processing service.
 
 ## Information used
 
-For requested file operations, the extension reads file paths, names, metadata, contents, and results. ZIP creation, extraction, and verification run inside your connected runtime. Native Colab upload, rename and folder-creation APIs are not intercepted or recorded. Selected files and folders can be downloaded together as one ZIP or deleted as a group. The current sidebar location is read in page memory to show a Back to /content shortcut outside the session folder. Sidebar locations, folder expansion, and preference changes are not tracked as history.
+PDF, HTML and Markdown exports read the open notebook in browser memory when requested. A temporary extension frame renders cells and their current outputs, including outputs omitted from Drive saves. Readable figures are embedded locally. Linked HTTPS images are requested from their original hosts without credentials or a referrer. Colab Extras generates the file locally and starts an ordinary browser download from the notebook tab. The frame is removed when the file is handed to Chrome, preparation fails or you cancel.
+
+For requested file operations, the extension reads file paths, names, metadata, contents, and results. ZIP creation, extraction, and verification run inside your connected runtime. Native Colab upload, rename and folder-creation APIs are not intercepted or recorded. Selected files and folders can be moved into a folder, downloaded together as one ZIP or deleted as a group. A group move sends the source and destination paths to the connected runtime through the Colab Contents API. The current sidebar location is read in page memory to show a Back to /content shortcut outside the session folder. Sidebar locations, folder expansion, and preference changes are not tracked as history.
 
 The extension does not collect unrelated browsing history, passwords, keystrokes, analytics, advertising identifiers, or payment information. It does not require an extension account.
 

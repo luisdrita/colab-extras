@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Notebook fixture</title>
+<div id="top-menubar"><button id="file-menu-button">File</button></div>
+<div id="file-menu" hidden><button id="download-submenu-menu-button">Download</button></div>
+<div id="download-submenu-menu" role="menu" hidden></div>
+<colab-file-browser><div class="file-tree-buttons" style="display:flex;align-items:center">
+  <button>Upload</button><button>Refresh</button><button>Mount Drive</button><button>Hidden files</button>
+</div></colab-file-browser>
+<script>
+  const file = document.querySelector('#file-menu');
+  const menuElement = document.querySelector('#download-submenu-menu');
+  document.querySelector('#file-menu-button').onclick = () => { file.hidden = false; };
+  file.querySelector('button').onclick = () => { menuElement.hidden = false; };
+  class MenuItem {
+    constructor(label) {
+      this.row = document.createElement('div');
+      this.row.setAttribute('role', 'menuitem');
+      this.row.textContent = label;
+    }
+    getElement() { return this.row; }
+    listen(type, handler) {
+      if (type === 'action') this.row.addEventListener('mouseup', () => {
+        handler();
+        file.hidden = menuElement.hidden = true;
+      });
+    }
+  }
+  const nativeItem = new MenuItem('Download .ipynb');
+  nativeItem.row.setAttribute('command', 'download-ipynb');
+  const menu = {addChild: child => menuElement.append(child.row)};
+  menu.addChild(nativeItem);
+  const parent = (id, menu) => ({getChild: name => name === id ? {getMenu: () => menu} : null});
+  const header = {menubar: {
+    googMenu: parent('file-menu-button', parent('download-submenu-menu-button', menu)),
+    getMenuItems: () => [nativeItem]
+  }};
+  window.colab = {global: {notebook: {header}}};
+</script>
