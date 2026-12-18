@@ -98,7 +98,7 @@ async function runDetails(target){
     if(job.cancelled){job.settled=true;return;}
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/folder_details.py',detailsSource);
+    await stageFile(job,'folder_details.py',detailsSource);
     if(job.cancelled){job.settled=true;return;}
     job.terminal.send(`python3 ${quote(job.dir+'/folder_details.py')} ${quote(path)} ${quote(job.dir)}\n`);
     job.started=true;
@@ -120,7 +120,8 @@ async function runDetails(target){
     const warning=await finishRuntimeWork(job);
     const detail=failure||(job.cancelled?'Scan cancelled.':job.path);
     finishStatus(job,failure?'Details failed':job.cancelled?'Scan cancelled':'Details ready',detail,Boolean(failure),warning);
-    if(failure||job.cancelled)view.error(detail);
+    if(discardStaleJobUI(job))view.close();
+    else if(failure||job.cancelled)view.error(detail);
     else view.render(job.result);
   }
 }

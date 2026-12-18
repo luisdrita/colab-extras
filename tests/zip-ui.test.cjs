@@ -10,7 +10,7 @@ const code=polling+'\n'+source.slice(source.indexOf('async function run(target,d
 async function run(download,{managed=false,cancel=false,cancelDuringCleanup=false,cancelBeforeStart=false,group=false,readStatus}={}){
   const events=[],runtime={};
   const ctx={runtime,kernel:{runtime}};
-  const sandbox={...core,crypto:require('node:crypto').webcrypto,jobs:new Map(),
+  const sandbox={...core,AbortController,setTimeout,clearTimeout,crypto:require('node:crypto').webcrypto,jobs:new Map(),
     archiveSource:'archive',context:()=>ctx,
     setStatus:(job,label)=>events.push({status:label}),addMenuItems:()=>{},
     sleep:async()=>{if(cancel)sandbox.jobs.get('/content/folder').cancelled=true;},
@@ -86,7 +86,7 @@ test('selected ZIP refuses a stale selection or an unexpected archive path',asyn
     const runtime={},ctx={runtime,kernel:{runtime}},events=[];
     const items=['/content/a','/content/b'].map(path=>({path,isDirectory:false}));
     const selection={runtime:stale?{}:runtime,items:new Map(items.map(item=>[item.path,item]))};
-    const sandbox={...core,archiveSource:'worker',context:()=>ctx,jobs:new Map(),crypto:require('node:crypto').webcrypto,
+    const sandbox={...core,AbortController,setTimeout,clearTimeout,archiveSource:'worker',context:()=>ctx,jobs:new Map(),crypto:require('node:crypto').webcrypto,
       setStatus:(job,label,detail)=>events.push(detail),finishStatus:(job,label,detail)=>{sandbox.jobs.delete(job.path);events.push(detail)},
       addMenuItems:()=>{},downloadPermission:async()=>false,sleep:async()=>{},put:async()=>{},cleanup:async()=>{},
       openTerminal:async()=>({send:()=>events.push('started'),close:async()=>{}}),document:{querySelector:()=>null},
@@ -134,4 +134,81 @@ test('a ready response from a replaced runtime cannot start a download',async()=
   assert.equal(events.filter(e=>e.read).length,1);
   assert.equal(events.find(e=>e.label).label,'ZIP status unknown');
   assert.ok(!events.some(e=>e.native||e.cleaned));
+});
+
+test('automatic ZIP cap uses finished bytes, including selected ZIPs, with either permission setting',async()=>{
+  const limit=100*1024*1024;
+  for(const group of [false,true])for(const managed of [false,true]){
+    const archive=group?'/content/selected-files (1).zip':'/content/folder.zip';
+    const result=size=>async()=>({json:async()=>({state:'ready',archive,size})});
+    const exact=await run(true,{group,managed,readStatus:result(limit)});
+    assert.equal(exact.filter(e=>managed?e.managed:e.native).length,1);
+    const larger=await run(true,{group,managed,readStatus:result(limit+1)});
+    assert.ok(!larger.some(e=>e.native||e.managed));
+    assert.ok(larger.some(e=>e.cleaned)&&larger.some(e=>e.sidebarRefreshed));
+    const saved=larger.find(e=>e.label);
+    assert.equal(saved.label,'ZIP saved');
+    assert.ok(saved.detail.includes(archive)&&saved.detail.includes('100 MiB'));
+    assert.equal((await run(false,{group,readStatus:result(limit+1)})).find(e=>e.label).label,'ZIP ready');
+  }
+});
+
+test('cancellation bounds frozen status, a hung read and an unresponsive cancellation marker',async()=>{
+  for(const mode of ['frozen','read','marker']){
+    const runtime={},job={dir:'/content/test',ctx:{runtime,kernel:{runtime}},started:true};
+    let expire,reads=0,writes=0;
+    const stuck=()=>new Promise(()=>{});
+    const sandbox={...core,AbortController,sleep:async()=>{},
+      request:async()=>{
+        if(++reads>1&&mode==='read')return stuck();
+        return {json:async()=>({state:'scanning'})};
+      },
+      put:async()=>{writes++;if(mode==='marker')return stuck();},
+      setTimeout:(fn,ms)=>{assert.equal(ms,15000);expire=fn;return 1;},clearTimeout:()=>{}};
+    vm.runInNewContext(polling,sandbox);
+    const statuses=sandbox.archiveJobStatuses(job);
+    await statuses.next();
+    job.cancelled=true;
+    sandbox.sendJobCancellation(job);
+    if(mode!=='read')for(let i=0;i<3;i++)await statuses.next();
+    const result=statuses.next();
+    await Promise.resolve();
+    expire();
+    await assert.rejects(result,/Cancellation was not confirmed within 15 seconds/);
+    assert.equal(writes,1);
+    assert.ok(job.pollController.signal.aborted);
+    assert.ok(!job.settled);
+  }
+});
+
+test('cleanup deletes only staged files in parallel, then the directory',async()=>{
+  for(const names of [['archive.py'],['archive.py','args.json'],['extract_archive.py','file_operations.py'],['folder_details.py']]){
+    const dir='/content/.colab-folder-zip-test',calls=[];
+    let release;
+    const barrier=new Promise(resolve=>{release=resolve;});
+    const sandbox={...core,request:async(ctx,url,method)=>{
+      assert.equal(method,'DELETE');
+      calls.push(url);
+      if(url!=='/api/contents'+dir)await barrier;
+    }};
+    vm.runInNewContext(source.slice(source.indexOf('async function cleanup(job)'),source.indexOf('async function run(target,download,')),sandbox);
+    const result=sandbox.cleanup({created:true,started:true,settled:true,dir,files:new Set(names)});
+    const targets=[...names,'status.json'].map(name=>'/api/contents'+dir+'/'+name);
+    assert.deepEqual(calls,targets);
+    release();
+    await result;
+    assert.deepEqual(calls,[...targets,'/api/contents'+dir]);
+  }
+});
+
+test('unconfirmed cancellation leaves staging alone and bounds terminal and refresh waits together',async()=>{
+  const runtime={},never=new Promise(()=>{});
+  const job={started:true,cancelled:true,created:true,ctx:{kernel:{runtime},runtime},cancelWrite:never,terminal:{close:()=>never}};
+  let refresh=false;
+  const sandbox={...core,setStatus:()=>{},addMenuItems:()=>{},document:{querySelector:q=>q==='colab-file-browser'?
+    {currentTree:{refresh:()=>{refresh=true;return never;}}}:null},
+    cleanup:()=>assert.fail('staging must be kept'),setTimeout:(fn,ms)=>{assert.equal(ms,3000);fn();},clearTimeout:()=>{}};
+  vm.runInNewContext(completion,sandbox);
+  await sandbox.finishRuntimeWork(job);
+  assert.ok(refresh);
 });

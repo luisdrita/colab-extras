@@ -1,7 +1,7 @@
 // File tools operate only when requested from the sidebar.
 if (document.querySelector('meta[name="colab-folder-zip-version"]')) return;
 const marker=document.createElement('meta');
-marker.name='colab-folder-zip-version';marker.content='0.15.0';document.head.append(marker);
+marker.name='colab-folder-zip-version';marker.content='0.16.3';document.head.append(marker);
 const jobs=new Map();
 let selected=null;
 function context(){
@@ -20,6 +20,8 @@ function folderPath(view){
   return file?.isDirectory ? filePath(view) : null;
 }
 function setStatus(job,label,detail=label,error=false,progress=null){
+  if(discardStaleJobUI(job.batch||job))return;
+  if(!job.finished&&!job.status)document.querySelector('[data-cfz-zip-notice]')?.remove();
   if(job.cancelled&&!job.finalizing&&!job.finished&&!error){label='Cancelling…';detail=label;progress=null;}
   job.status={label,detail,error,progress};
   if(job.groupRows){
@@ -73,20 +75,57 @@ function setRowStatus(job,label,detail,error,progress){
 function finishStatus(job,label,detail,error=false,warning=''){
   jobs.delete(job.path);
   job.finished=true;
-  setStatus(job,label,warning?detail+' '+warning:detail,error||Boolean(warning));
+  setStatus(job,label,warning?detail+' '+warning:detail,error||Boolean(warning&&!job.limitNotice));
+  if(job.limitNotice&&!discardStaleJobUI(job)){
+    // One notice for the whole selection, not a copy on every selected row.
+    const row=job.groupRows?.get(job.path)||job;
+    const message=job.limitNotice+(warning?' '+warning:'');
+    setRowStatus(row,'ZIP saved',message,true);
+    if(row.badge?.getClientRects().length){
+      row.badge.style.color='var(--colab-secondary-text-color,inherit)';
+    }else{
+      row.badge?.remove();
+      const notice=document.createElement('div');
+      notice.dataset.cfzZipNotice='';
+      notice.setAttribute('role','status');
+      notice.style.cssText='font-size:12px;line-height:1.4;margin:4px 12px;overflow-wrap:anywhere';
+      notice.textContent='ZIP saved at '+message;
+      document.querySelector('.file-tree-buttons')?.after(notice);
+    }
+  }
   job.fallback?.element.remove();
   addMenuItems();
 }
 async function cleanup(job){
   if(!job.created)return;
-  // Only job staging files are removed. The saved sibling ZIP is retained.
-  const names=['archive.py','extract_archive.py','delete_folder.py','folder_details.py','file_operations.py','args.json','status.json','status.tmp','pid','cancel','archive.partial'];
-  for(const name of names){
-    try{await request(job.ctx,'/api/contents/'+encodePath(job.dir+'/'+name),'DELETE');}
+  const url='/api/contents/'+encodePath(job.dir);
+  async function remove(name){
+    try{await request(job.ctx,name?url+'/'+name:url,'DELETE');}
     catch(error){if(error.status!==404)throw error;}
   }
-  try{await request(job.ctx,'/api/contents/'+encodePath(job.dir),'DELETE');}catch(error){if(error.status!==404)throw error;}
+  // Only the files uploaded for this job and its confirmed result are known
+  // to exist. Wait for every file before trying to remove the empty folder.
+  const files=job.files||new Set();
+  if(job.started&&job.settled)files.add('status.json');
+  if(job.cancelDelivered)files.add('cancel');
+  const deleted=await Promise.allSettled([...files].map(remove));
+  const failure=deleted.find(result=>result.status==='rejected');
+  if(failure)throw failure.reason;
+  try{await remove();}
+  catch(error){
+    // A lost PUT response or an interrupted worker can leave a temporary
+    // file. Never recursively delete unknown contents or a sibling archive.
+    if(![400,409].includes(error.status))throw error;
+    const listing=await (await request(job.ctx,url+'?content=1')).json();
+    const known=new Set(['archive.py','extract_archive.py','delete_folder.py','folder_details.py',
+      'file_operations.py','args.json','status.json','status.tmp','pid','cancel','archive.partial']);
+    const remaining=listing.content;
+    if(!Array.isArray(remaining)||!remaining.every(f=>f.type==='file'&&known.has(f.name)))throw error;
+    await Promise.all(remaining.map(f=>remove(f.name)));
+    await remove();
+  }
 }
+
 async function run(target,download,selection=null){
   if(jobs.size)return;
   let ctx,path,plan;
@@ -112,8 +151,8 @@ async function run(target,download,selection=null){
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/archive.py',archiveSource);
-    if(plan)await put(ctx,job.dir+'/args.json',JSON.stringify(plan));
+    await stageFile(job,'archive.py',archiveSource);
+    if(plan)await stageFile(job,'args.json',JSON.stringify(plan));
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal.send(`python3 -B ${quote(job.dir+'/archive.py')} ${plan?'--selection':quote(path)} ${quote(job.dir)}\n`);
     job.started=true;
@@ -127,13 +166,20 @@ async function run(target,download,selection=null){
       setStatus(job,fraction!==null?`${label} ${Math.round(fraction*100)}%`:`${label}…`,undefined,false,fraction);
     }
     if(job.cancelled)throw new Error('Cancelled.');
+    if(download && job.result.size>zipDownloadLimit){
+      job.limitNotice=job.result.archive+'. Automatic downloads are limited to '+formatBytes(zipDownloadLimit)+'.';
+      outcome={label:'ZIP saved',detail:job.limitNotice};
+      return;
+    }
     if(download){
       await downloadArchive(job);
       if(job.cancelled)throw new Error('Cancelled.');
     }
     outcome={label:download?'Download started':'ZIP ready',detail:'Saved '+job.result.archive};
   }catch(error){
-    if(error instanceof ArchiveStatusUnavailable){
+    if(job.downloadUnconfirmed){
+      outcome={label:'Download status unknown',detail:'Cancellation was not confirmed. Check Chrome downloads before retrying. ZIP remains at '+job.result.archive+'.',error:true};
+    }else if(error instanceof ArchiveStatusUnavailable){
       outcome={label:'ZIP status unknown',detail:error.message+' Refresh Files and check for the ZIP before starting again.',error:true};
     }else{
       const suffix=job.result?' ZIP remains at '+job.result.archive+'.':'';
@@ -154,6 +200,7 @@ function cancelJob(path,expected){
   // accept a stale Cancel click or replace its final status.
   if(!job||(expected&&expected!==job)||job.finished||job.finalizing||job.cancelled)return;
   job.cancelled=true;
+  job.watchDownloadCancel?.();
   job.transfer?.abort();
   if(job.kind!=='move'&&job.started&&!job.settled)void sendJobCancellation(job);
   if(job.rows){job.phase='Cancelling…';updateBatchStatuses(job);}
@@ -264,6 +311,7 @@ const observer=new MutationObserver(records=>{
   // Colab replaces rows during refresh. Restore an active ring even while
   // waiting for a backend request that is not producing progress callbacks.
   for(const job of jobs.values()){
+    if(discardStaleJobUI(job))continue;
     if(job.rows){if(filesChanged)updateBatchStatuses(job);}
     else if(job.groupRows){
       if(filesChanged&&!job.finished&&job.status){

@@ -13,8 +13,8 @@ async function runExtract(target){
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/extract_archive.py',extractSource);
-    await put(ctx,job.dir+'/file_operations.py',fileOperationsSource);
+    await stageFile(job,'extract_archive.py',extractSource);
+    await stageFile(job,'file_operations.py',fileOperationsSource);
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal.send(`python3 -B ${quote(job.dir+'/extract_archive.py')} ${quote(path)} ${quote(job.dir)}${preferences.overwrite?' --overwrite':''}\n`);
     job.started=true;

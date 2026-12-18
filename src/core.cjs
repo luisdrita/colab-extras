@@ -56,12 +56,20 @@ function validateExtraction(result, source) {
 }
 const encodePath = path => path.replace(/^\//, '').split('/').map(encodeURIComponent).join('/');
 const quote = text => "'" + text.replaceAll("'", "'\"'\"'") + "'";
-function assertRuntime(ctx) {
-  if (ctx.kernel.runtime !== ctx.runtime) throw new Error('The runtime changed. Reconnect and try again.');
+function currentRuntime(ctx) {
+  const notebook = typeof window !== 'undefined' && window.colab?.global?.notebook;
+  const kernel = notebook && (notebook.getKernel?.() || notebook.kernel);
+  return (!kernel || kernel === ctx.kernel) && ctx.kernel.runtime === ctx.runtime;
 }
-async function request(ctx, path, method = 'GET', body, signal) {
+function assertRuntime(ctx) {
+  if (!currentRuntime(ctx)) throw new Error('The runtime changed. Reconnect and try again.');
+}
+async function request(ctx, path, method = 'GET', body, signal, timeoutMs = 30000) {
   assertRuntime(ctx);
-  const opts = {method, headers: new Headers({'Content-Type':'application/json'}), signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)};
+  // Streaming downloads supply their own inactivity timer and abort signal.
+  const timeout = timeoutMs === null && signal ? null : AbortSignal.timeout(timeoutMs);
+  const opts = {method, headers: new Headers({'Content-Type':'application/json'}),
+    signal: timeout && signal ? AbortSignal.any([signal, timeout]) : signal || timeout};
   if (body !== undefined) opts.body = JSON.stringify(body);
   const response = await ctx.xhr.fetch(path, opts);
   if (!response.ok) {
@@ -71,8 +79,8 @@ async function request(ctx, path, method = 'GET', body, signal) {
   }
   return response;
 }
-async function put(ctx, path, content) {
-  return request(ctx, '/api/contents/' + encodePath(path), 'PUT', {type:'file', format:'text', content});
+async function put(ctx, path, content, signal) {
+  return request(ctx, '/api/contents/' + encodePath(path), 'PUT', {type:'file', format:'text', content}, signal);
 }
 async function openTerminal(ctx) {
   // Never attach to Colab's shared /colab/tty shell.
@@ -109,9 +117,10 @@ async function openTerminal(ctx) {
   } catch (error) { await cleanup(); throw error; }
   finally { clearTimeout(timer); }
 }
+const zipDownloadLimit = 100 * 1024 * 1024;
 function validateArchive(result, source) {
   const suffix = typeof result.archive === 'string' && result.archive.startsWith(source) ? result.archive.slice(source.length) : '';
-  if (!/^(?: \([1-9]\d*\))?\.zip$/.test(suffix) || !Number.isFinite(result.size) || result.size < 0) throw new Error('Unexpected archive result.');
+  if (!/^(?: \([1-9]\d*\))?\.zip$/.test(suffix) || !Number.isSafeInteger(result.size) || result.size < 0) throw new Error('Unexpected archive result.');
   return result.archive;
 }
 function formatBytes(bytes) {
@@ -162,4 +171,4 @@ function validateDeletionStatus(result, plan) {
   return result;
 }
 // Exports are removed by build.py; the browser bundle keeps these functions private.
-module.exports = {normalizePath, deletionPath, conflictingJob, isExtractable, extractionPath, matchesExtractionDestination, validateExtraction, encodePath, quote, assertRuntime, request, put, openTerminal, validateArchive, formatBytes, validateDetails, planSelection, planDeletion:planSelection, validateDeletionStatus};
+module.exports = {zipDownloadLimit, normalizePath, deletionPath, conflictingJob, isExtractable, extractionPath, matchesExtractionDestination, validateExtraction, encodePath, quote, currentRuntime, assertRuntime, request, put, openTerminal, validateArchive, formatBytes, validateDetails, planSelection, planDeletion:planSelection, validateDeletionStatus};

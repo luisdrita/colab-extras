@@ -14,7 +14,7 @@ const assert=require('node:assert/strict');
       const wait=stage=>new Promise(resolve=>{window.held={stage,resolve};});
       const heldCleanups=new Set();
       xhr.fetch=async function(path,opts){
-        if(opts.method==='DELETE'&&path.endsWith('/archive.py')&&!heldCleanups.has(path)){
+        if(opts.method==='DELETE'&&path.endsWith('/status.json')&&!heldCleanups.has(path)){
           heldCleanups.add(path);await wait('cleanup');
         }
         return fetch.apply(this,arguments);
@@ -105,5 +105,39 @@ const assert=require('node:assert/strict');
     assert.equal(await details.isEnabled(),true);
     assert.deepEqual(errors,[]);
     console.log('PASS three-item delete keeps early finishers visible, then keeps the toolbar ring until Files is ready');
+    for(const group of [false,true]){
+      await page.goto(url);
+      await page.evaluate(()=>{state.archiveSize=100*1024*1024+1;});
+      if(group)for(const item of batchRows)await item.locator('.file-tree-name').last().click({modifiers:[modifier]});
+      const target=group?row:batchRows[2];
+      await target.click({button:'right'});
+      await (group?zip:page.getByRole('menuitem',{name:'ZIP and download',exact:true})).click();
+      const notice=page.getByText(/Automatic downloads are limited to 100 MiB/);
+      await notice.waitFor();
+      assert.equal(await notice.count(),1);
+      assert.ok((await notice.innerText()).includes(group?'/content/selected-files.zip':'/content/results.zip'));
+      assert.doesNotMatch(await page.locator('#events').innerText(),/Download requested/);
+      assert.equal(await rings.count(),0);
+    }
+    console.log('PASS oversized single and group ZIPs show one saved location and skip download');
+
+    await page.goto(url);
+    await scenario.selectOption('slow');
+    await batchRows[2].click({button:'right'});
+    await page.getByRole('menuitem',{name:'ZIP only',exact:true}).click();
+    await page.waitForFunction(()=>state.ticks>0);
+    await page.evaluate(()=>{
+      kernel.runtime={replacement:true};
+      const view=document.querySelector('[data-path="/content/results"]');
+      const next=view.cloneNode(true);
+      next.querySelectorAll('[data-cfz-status]').forEach(e=>e.remove());
+      next.file={...view.file};next.getFile=()=>next.file;
+      view.replaceWith(next);
+    });
+    await page.waitForTimeout(1100);
+    assert.equal(await rings.count(),0);
+    assert.equal(await page.locator('[data-cfz-status]').count(),0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS a new runtime with the same paths never receives old progress or errors');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

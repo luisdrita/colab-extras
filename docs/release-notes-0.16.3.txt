@@ -1,0 +1,18 @@
+Colab Extras 0.16.3 adds GPU warnings and a compute-unit graph to Google Colab. Refresh any open Colab tabs after updating.
+
+### Monitor your runtime
+
+- Open **View resources** to see estimated compute units used since tracking began. The graph uses the hourly rate Colab reports across your active sessions.
+- **GPU idle** warns you after at least five minutes of zero utilization readings in a visible notebook with one active GPU session consuming compute units.
+- **GPU mismatch** shows when Colab assigns a different model from the one you specifically requested.
+
+The warnings are informational. You control when to disconnect or switch runtimes.
+
+### Work with files and exports
+
+- ZIPs of up to 100 MiB download automatically when requested. Larger archives stay in Colab, and Files shows where to find them.
+- Tracked transfers now allow 30 seconds between blocks of data, so an active transfer can take longer than 30 seconds.
+- ZIP, extraction and folder inspection clean up temporary files faster. If a worker stops responding to cancellation, the sidebar releases the controls and flags the uncertain result.
+- Notebook exports retry temporary read errors and can restart an interrupted renderer once before downloading.
+
+Chrome permissions are unchanged from 0.15.0.

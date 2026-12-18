@@ -58,12 +58,20 @@ function validateExtraction(result, source) {
 }
 const encodePath = path => path.replace(/^\//, '').split('/').map(encodeURIComponent).join('/');
 const quote = text => "'" + text.replaceAll("'", "'\"'\"'") + "'";
-function assertRuntime(ctx) {
-  if (ctx.kernel.runtime !== ctx.runtime) throw new Error('The runtime changed. Reconnect and try again.');
+function currentRuntime(ctx) {
+  const notebook = typeof window !== 'undefined' && window.colab?.global?.notebook;
+  const kernel = notebook && (notebook.getKernel?.() || notebook.kernel);
+  return (!kernel || kernel === ctx.kernel) && ctx.kernel.runtime === ctx.runtime;
 }
-async function request(ctx, path, method = 'GET', body, signal) {
+function assertRuntime(ctx) {
+  if (!currentRuntime(ctx)) throw new Error('The runtime changed. Reconnect and try again.');
+}
+async function request(ctx, path, method = 'GET', body, signal, timeoutMs = 30000) {
   assertRuntime(ctx);
-  const opts = {method, headers: new Headers({'Content-Type':'application/json'}), signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)};
+  // Streaming downloads supply their own inactivity timer and abort signal.
+  const timeout = timeoutMs === null && signal ? null : AbortSignal.timeout(timeoutMs);
+  const opts = {method, headers: new Headers({'Content-Type':'application/json'}),
+    signal: timeout && signal ? AbortSignal.any([signal, timeout]) : signal || timeout};
   if (body !== undefined) opts.body = JSON.stringify(body);
   const response = await ctx.xhr.fetch(path, opts);
   if (!response.ok) {
@@ -73,8 +81,8 @@ async function request(ctx, path, method = 'GET', body, signal) {
   }
   return response;
 }
-async function put(ctx, path, content) {
-  return request(ctx, '/api/contents/' + encodePath(path), 'PUT', {type:'file', format:'text', content});
+async function put(ctx, path, content, signal) {
+  return request(ctx, '/api/contents/' + encodePath(path), 'PUT', {type:'file', format:'text', content}, signal);
 }
 async function openTerminal(ctx) {
   // Never attach to Colab's shared /colab/tty shell.
@@ -111,9 +119,10 @@ async function openTerminal(ctx) {
   } catch (error) { await cleanup(); throw error; }
   finally { clearTimeout(timer); }
 }
+const zipDownloadLimit = 100 * 1024 * 1024;
 function validateArchive(result, source) {
   const suffix = typeof result.archive === 'string' && result.archive.startsWith(source) ? result.archive.slice(source.length) : '';
-  if (!/^(?: \([1-9]\d*\))?\.zip$/.test(suffix) || !Number.isFinite(result.size) || result.size < 0) throw new Error('Unexpected archive result.');
+  if (!/^(?: \([1-9]\d*\))?\.zip$/.test(suffix) || !Number.isSafeInteger(result.size) || result.size < 0) throw new Error('Unexpected archive result.');
   return result.archive;
 }
 function formatBytes(bytes) {
@@ -242,17 +251,38 @@ function createProgress(label,onCancel,cancelOnToolbarHover=true){
 
 class ArchiveStatusUnavailable extends Error {}
 
-// Each worker polls its own cancellation marker and publishes status atomically.
+const cancellationGraceMs = 15000;
+
+// The marker is idempotent. Bound the wait for acknowledgement even when a
+// status read is already in flight or keeps returning valid but frozen JSON.
 function sendJobCancellation(job) {
-  if(job.cancelDelivered||job.settled)return;
-  if(!job.cancelWrite){
-    job.cancelWrite=put(job.ctx,job.dir+'/cancel','cancel').then(()=>{
-      job.cancelDelivered=true;
-    }).catch(()=>{
-      // A timeout is ambiguous. Retry the same idempotent marker on the next poll.
-    }).finally(()=>{job.cancelWrite=null;});
+  if (job.settled || job.cancelExpired) return;
+  if (!job.cancelTimer) {
+    job.cancelTimer = setTimeout(() => {
+      job.cancelExpired = true;
+      job.pollController?.abort();
+      job.interruptWait?.();
+    }, cancellationGraceMs);
+  }
+  if (job.cancelDelivered) return;
+  if (!job.cancelWrite) {
+    job.cancelWrite = put(job.ctx, job.dir + '/cancel', 'cancel', job.pollController?.signal).then(() => {
+      job.cancelDelivered = true;
+    }).catch(() => {
+      // Retry the same marker on the next poll while the deadline permits.
+    }).finally(() => { job.cancelWrite = null; });
   }
   return job.cancelWrite;
+}
+
+async function readWorkerStatus(job, url) {
+  await sleep(750);
+  if (job.cancelled) void sendJobCancellation(job);
+  job.pollController.signal.throwIfAborted();
+  const response = await request(job.ctx, url + '?t=' + Date.now(), 'GET', undefined, job.pollController.signal);
+  const result = await response.json();
+  assertRuntime(job.ctx);
+  return result;
 }
 
 async function* archiveJobStatuses(job) {
@@ -261,37 +291,50 @@ async function* archiveJobStatuses(job) {
   let receivedStatus = false;
   let startupMisses = 0;
   let consecutiveReadErrors = 0;
-
-  while (true) {
-    await sleep(750);
-    if (job.cancelled) await sendJobCancellation(job);
-
-    let result;
-    try {
-      const response = await request(ctx, url + '?t=' + Date.now());
-      result = await response.json();
-      assertRuntime(ctx);
-    } catch (error) {
-      if (ctx.kernel.runtime !== ctx.runtime) {
-        throw new ArchiveStatusUnavailable('The runtime changed.');
-      }
-      if (error.status === 404 && !receivedStatus) {
-        // Allow the worker time to start without spending its recovery attempts.
-        if (++startupMisses < 30) continue;
-      } else {
-        const transient = !error.status || [404, 408, 429].includes(error.status) || error.status >= 500;
-        if (transient && ++consecutiveReadErrors <= 2) {
-          setStatus(job, 'Rechecking status…', 'Waiting for the existing job’s status.');
-          continue;
+  job.pollController = new AbortController();
+  try {
+    while (true) {
+      let result;
+      try {
+        // Some runtime proxies ignore the abort signal. Race the current
+        // read only, without accumulating callbacks over a long-running job.
+        const interrupted = new Promise(resolve => { job.interruptWait = resolve; });
+        if (!job.cancelExpired) result = await Promise.race([readWorkerStatus(job, url), interrupted]);
+        if (job.cancelExpired) throw new Error();
+      } catch (error) {
+        if (!currentRuntime(ctx)) throw new ArchiveStatusUnavailable('The runtime changed.');
+        if (job.cancelExpired) {
+          throw new ArchiveStatusUnavailable('Cancellation was not confirmed within 15 seconds. The runtime may still be working.');
         }
+        if (error.status === 404 && !receivedStatus) {
+          if (++startupMisses < 30) continue;
+        } else {
+          const transient = !error.status || [404, 408, 429].includes(error.status) || error.status >= 500;
+          if (transient && ++consecutiveReadErrors <= 2) {
+            setStatus(job, 'Rechecking status…', 'Waiting for the existing job’s status.');
+            continue;
+          }
+        }
+        throw new ArchiveStatusUnavailable(error.message || 'Colab could not read the job status.');
+      } finally {
+        job.interruptWait = null;
       }
-      throw new ArchiveStatusUnavailable(error.message || 'Colab could not read the job status.');
+      receivedStatus = true;
+      consecutiveReadErrors = 0;
+      yield result;
     }
-
-    receivedStatus = true;
-    consecutiveReadErrors = 0;
-    yield result;
+  } finally {
+    if (job.cancelTimer) clearTimeout(job.cancelTimer);
+    job.pollController.abort();
   }
+}
+
+function discardStaleJobUI(job){
+  if(!job.ctx || currentRuntime(job.ctx))return false;
+  job.badge?.remove();
+  job.fallback?.element.remove();
+  for(const row of (job.rows||job.groupRows)?.values()||[])row.badge?.remove();
+  return true;
 }
 
 // Keep a visible indicator when Colab replaces or removes the last affected row.
@@ -299,7 +342,7 @@ function syncProgressFallback(job){
   const rows=job.rows||job.groupRows;
   const visible=row=>row.badge?.cfzProgress?.element.getClientRects().length>0;
   const hasRow=rows?[...rows.values()].some(visible):visible(job);
-  if(job.finished||hasRow||(job.ctx&&job.ctx.kernel.runtime!==job.ctx.runtime)){
+  if(job.finished||hasRow||(job.ctx&&!currentRuntime(job.ctx))){
     job.fallback?.element.remove();
     return;
   }
@@ -322,10 +365,15 @@ async function refreshJobFiles(job){
   const parents=new Set(affected.map(path=>path.slice(0,path.lastIndexOf('/'))));
   if(job.kind==='move')parents.add(job.path);
   for(const path of parents){
-    if(document.querySelector('colab-file-browser')?.currentTree!==tree||job.ctx.kernel.runtime!==job.ctx.runtime)break;
+    if(document.querySelector('colab-file-browser')?.currentTree!==tree||!currentRuntime(job.ctx))break;
     const view=[...tree.querySelectorAll?.('colab-file-view')||[]].find(v=>filePath(v)===path);
     if(view&&view!==tree.root&&view.isOpen?.())await view.refresh();
   }
+}
+
+async function stageFile(job,name,content){
+  await put(job.ctx,job.dir+'/'+name,content);
+  (job.files??=new Set()).add(name);
 }
 
 async function finishRuntimeWork(job){
@@ -339,12 +387,22 @@ async function finishRuntimeWork(job){
   const warnings=[];
   phase('Finishing…');
   addMenuItems();
-  await job.cancelWrite;
+  if(job.kind!=='move'&&job.cancelled&&job.started&&!job.settled){
+    // A silent runtime may also ignore terminal close and Files refresh.
+    // Give those best-effort requests a shared deadline and keep staging.
+    let timeout;
+    const pending=[Promise.resolve().then(()=>job.terminal?.close())];
+    if(job.kind!=='details'&&currentRuntime(job.ctx))pending.push(refreshJobFiles(job));
+    try{
+      await Promise.race([Promise.allSettled(pending),new Promise(resolve=>{timeout=setTimeout(resolve,3000);})]);
+    }finally{clearTimeout(timeout);}
+    return '';
+  }
   try{await job.terminal?.close();}catch{warnings.push('The job terminal could not be closed.');}
   if(job.settled||(job.created&&!job.started)){
     try{await cleanup(job);}catch{warnings.push('Some temporary job files could not be removed.');}
   }
-  if(job.started&&job.kind!=='details'&&job.ctx.kernel.runtime===job.ctx.runtime){
+  if(job.started&&job.kind!=='details'&&currentRuntime(job.ctx)){
     phase('Updating Files…');
     try{await refreshJobFiles(job);}catch{warnings.push('The Files sidebar could not be updated. Refresh Files.');}
   }
@@ -354,7 +412,7 @@ async function finishRuntimeWork(job){
 // File tools operate only when requested from the sidebar.
 if (document.querySelector('meta[name="colab-folder-zip-version"]')) return;
 const marker=document.createElement('meta');
-marker.name='colab-folder-zip-version';marker.content='0.15.0';document.head.append(marker);
+marker.name='colab-folder-zip-version';marker.content='0.16.3';document.head.append(marker);
 const jobs=new Map();
 let selected=null;
 function context(){
@@ -373,6 +431,8 @@ function folderPath(view){
   return file?.isDirectory ? filePath(view) : null;
 }
 function setStatus(job,label,detail=label,error=false,progress=null){
+  if(discardStaleJobUI(job.batch||job))return;
+  if(!job.finished&&!job.status)document.querySelector('[data-cfz-zip-notice]')?.remove();
   if(job.cancelled&&!job.finalizing&&!job.finished&&!error){label='Cancelling…';detail=label;progress=null;}
   job.status={label,detail,error,progress};
   if(job.groupRows){
@@ -426,20 +486,57 @@ function setRowStatus(job,label,detail,error,progress){
 function finishStatus(job,label,detail,error=false,warning=''){
   jobs.delete(job.path);
   job.finished=true;
-  setStatus(job,label,warning?detail+' '+warning:detail,error||Boolean(warning));
+  setStatus(job,label,warning?detail+' '+warning:detail,error||Boolean(warning&&!job.limitNotice));
+  if(job.limitNotice&&!discardStaleJobUI(job)){
+    // One notice for the whole selection, not a copy on every selected row.
+    const row=job.groupRows?.get(job.path)||job;
+    const message=job.limitNotice+(warning?' '+warning:'');
+    setRowStatus(row,'ZIP saved',message,true);
+    if(row.badge?.getClientRects().length){
+      row.badge.style.color='var(--colab-secondary-text-color,inherit)';
+    }else{
+      row.badge?.remove();
+      const notice=document.createElement('div');
+      notice.dataset.cfzZipNotice='';
+      notice.setAttribute('role','status');
+      notice.style.cssText='font-size:12px;line-height:1.4;margin:4px 12px;overflow-wrap:anywhere';
+      notice.textContent='ZIP saved at '+message;
+      document.querySelector('.file-tree-buttons')?.after(notice);
+    }
+  }
   job.fallback?.element.remove();
   addMenuItems();
 }
 async function cleanup(job){
   if(!job.created)return;
-  // Only job staging files are removed. The saved sibling ZIP is retained.
-  const names=['archive.py','extract_archive.py','delete_folder.py','folder_details.py','file_operations.py','args.json','status.json','status.tmp','pid','cancel','archive.partial'];
-  for(const name of names){
-    try{await request(job.ctx,'/api/contents/'+encodePath(job.dir+'/'+name),'DELETE');}
+  const url='/api/contents/'+encodePath(job.dir);
+  async function remove(name){
+    try{await request(job.ctx,name?url+'/'+name:url,'DELETE');}
     catch(error){if(error.status!==404)throw error;}
   }
-  try{await request(job.ctx,'/api/contents/'+encodePath(job.dir),'DELETE');}catch(error){if(error.status!==404)throw error;}
+  // Only the files uploaded for this job and its confirmed result are known
+  // to exist. Wait for every file before trying to remove the empty folder.
+  const files=job.files||new Set();
+  if(job.started&&job.settled)files.add('status.json');
+  if(job.cancelDelivered)files.add('cancel');
+  const deleted=await Promise.allSettled([...files].map(remove));
+  const failure=deleted.find(result=>result.status==='rejected');
+  if(failure)throw failure.reason;
+  try{await remove();}
+  catch(error){
+    // A lost PUT response or an interrupted worker can leave a temporary
+    // file. Never recursively delete unknown contents or a sibling archive.
+    if(![400,409].includes(error.status))throw error;
+    const listing=await (await request(job.ctx,url+'?content=1')).json();
+    const known=new Set(['archive.py','extract_archive.py','delete_folder.py','folder_details.py',
+      'file_operations.py','args.json','status.json','status.tmp','pid','cancel','archive.partial']);
+    const remaining=listing.content;
+    if(!Array.isArray(remaining)||!remaining.every(f=>f.type==='file'&&known.has(f.name)))throw error;
+    await Promise.all(remaining.map(f=>remove(f.name)));
+    await remove();
+  }
 }
+
 async function run(target,download,selection=null){
   if(jobs.size)return;
   let ctx,path,plan;
@@ -465,8 +562,8 @@ async function run(target,download,selection=null){
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/archive.py',archiveSource);
-    if(plan)await put(ctx,job.dir+'/args.json',JSON.stringify(plan));
+    await stageFile(job,'archive.py',archiveSource);
+    if(plan)await stageFile(job,'args.json',JSON.stringify(plan));
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal.send(`python3 -B ${quote(job.dir+'/archive.py')} ${plan?'--selection':quote(path)} ${quote(job.dir)}\n`);
     job.started=true;
@@ -480,13 +577,20 @@ async function run(target,download,selection=null){
       setStatus(job,fraction!==null?`${label} ${Math.round(fraction*100)}%`:`${label}…`,undefined,false,fraction);
     }
     if(job.cancelled)throw new Error('Cancelled.');
+    if(download && job.result.size>zipDownloadLimit){
+      job.limitNotice=job.result.archive+'. Automatic downloads are limited to '+formatBytes(zipDownloadLimit)+'.';
+      outcome={label:'ZIP saved',detail:job.limitNotice};
+      return;
+    }
     if(download){
       await downloadArchive(job);
       if(job.cancelled)throw new Error('Cancelled.');
     }
     outcome={label:download?'Download started':'ZIP ready',detail:'Saved '+job.result.archive};
   }catch(error){
-    if(error instanceof ArchiveStatusUnavailable){
+    if(job.downloadUnconfirmed){
+      outcome={label:'Download status unknown',detail:'Cancellation was not confirmed. Check Chrome downloads before retrying. ZIP remains at '+job.result.archive+'.',error:true};
+    }else if(error instanceof ArchiveStatusUnavailable){
       outcome={label:'ZIP status unknown',detail:error.message+' Refresh Files and check for the ZIP before starting again.',error:true};
     }else{
       const suffix=job.result?' ZIP remains at '+job.result.archive+'.':'';
@@ -507,6 +611,7 @@ function cancelJob(path,expected){
   // accept a stale Cancel click or replace its final status.
   if(!job||(expected&&expected!==job)||job.finished||job.finalizing||job.cancelled)return;
   job.cancelled=true;
+  job.watchDownloadCancel?.();
   job.transfer?.abort();
   if(job.kind!=='move'&&job.started&&!job.settled)void sendJobCancellation(job);
   if(job.rows){job.phase='Cancelling…';updateBatchStatuses(job);}
@@ -617,6 +722,7 @@ const observer=new MutationObserver(records=>{
   // Colab replaces rows during refresh. Restore an active ring even while
   // waiting for a backend request that is not producing progress callbacks.
   for(const job of jobs.values()){
+    if(discardStaleJobUI(job))continue;
     if(job.rows){if(filesChanged)updateBatchStatuses(job);}
     else if(job.groupRows){
       if(filesChanged&&!job.finished&&job.status){
@@ -732,7 +838,7 @@ async function runDetails(target){
     if(job.cancelled){job.settled=true;return;}
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/folder_details.py',detailsSource);
+    await stageFile(job,'folder_details.py',detailsSource);
     if(job.cancelled){job.settled=true;return;}
     job.terminal.send(`python3 ${quote(job.dir+'/folder_details.py')} ${quote(path)} ${quote(job.dir)}\n`);
     job.started=true;
@@ -754,7 +860,8 @@ async function runDetails(target){
     const warning=await finishRuntimeWork(job);
     const detail=failure||(job.cancelled?'Scan cancelled.':job.path);
     finishStatus(job,failure?'Details failed':job.cancelled?'Scan cancelled':'Details ready',detail,Boolean(failure),warning);
-    if(failure||job.cancelled)view.error(detail);
+    if(discardStaleJobUI(job))view.close();
+    else if(failure||job.cancelled)view.error(detail);
     else view.render(job.result);
   }
 }
@@ -774,8 +881,8 @@ async function runExtract(target){
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/extract_archive.py',extractSource);
-    await put(ctx,job.dir+'/file_operations.py',fileOperationsSource);
+    await stageFile(job,'extract_archive.py',extractSource);
+    await stageFile(job,'file_operations.py',fileOperationsSource);
     if(job.cancelled)throw new Error('Cancelled.');
     job.terminal.send(`python3 -B ${quote(job.dir+'/extract_archive.py')} ${quote(path)} ${quote(job.dir)}${preferences.overwrite?' --overwrite':''}\n`);
     job.started=true;
@@ -855,6 +962,21 @@ async function downloadPermission(){
   catch{return false;}
 }
 async function downloadArchive(job){
+  // After ZIP creation the worker is already done. Colab's download or
+  // Chrome's download manager may still be waiting for acknowledgement.
+  let timer;
+  const unconfirmed=new Promise((_,reject)=>{
+    job.watchDownloadCancel=()=>{
+      timer=setTimeout(()=>{
+        job.downloadUnconfirmed=true;
+        reject(new Error('Download cancellation was not confirmed.'));
+      },cancellationGraceMs);
+    };
+  });
+  try{await Promise.race([transferArchive(job),unconfirmed]);}
+  finally{clearTimeout(timer);job.watchDownloadCancel=null;}
+}
+async function transferArchive(job){
   const tracked=await (job.downloadPermission||downloadPermission());
   assertRuntime(job.ctx);
   if(job.cancelled)throw new Error('Cancelled.');
@@ -873,19 +995,65 @@ async function downloadArchive(job){
   await file.download({
     get canceled(){return job.cancelled;},
     update:n=>{
+      if(job.cancelled||job.finished||job.finalizing)return;
       const fraction=Number.isFinite(n)?Math.min(1,Math.max(0,n)):null;
       setStatus(job,fraction!==null?`Downloading ${Math.round(fraction*100)}%`:'Downloading…',job.result.archive,false,fraction);
     }
   });
 }
-async function managedDownload(job){
-  job.transfer=new AbortController();
-  let blob;
+async function readZipDownload(job){
+  const controller=job.transfer=new AbortController();
+  let timer,stalled=false;
+  function resetTimer(){
+    clearTimeout(timer);
+    timer=setTimeout(()=>{stalled=true;controller.abort();},30000);
+  }
+  async function receive(){
+    const response=await request(job.ctx,'/files/'+encodePath(job.result.archive),'GET',undefined,controller.signal,null);
+    controller.signal.throwIfAborted();
+    if(!response.body?.getReader)throw new Error('Colab did not return a ZIP stream.');
+    const reader=response.body.getReader();
+    const chunks=[];
+    let received=0,percent=-1;
+    while(true){
+      const {done,value}=await reader.read();
+      controller.signal.throwIfAborted();
+      if(done)break;
+      if(!value.byteLength)continue;
+      if(job.cancelled)throw new Error('Cancelled.');
+      received+=value.byteLength;
+      if(received>zipDownloadLimit || received>job.result.size)throw new Error('The ZIP size changed during download.');
+      chunks.push(value);
+      resetTimer();
+      const progress=received/job.result.size;
+      if(Math.floor(progress*100)!==percent){
+        percent=Math.floor(progress*100);
+        setStatus(job,'Downloading…',job.result.archive,false,progress);
+      }
+    }
+    if(received!==job.result.size)throw new Error('Incomplete ZIP transfer. Try downloading the saved archive again.');
+    return new Blob(chunks,{type:'application/zip'});
+  }
   try{
-    const response=await request(job.ctx,'/files/'+encodePath(job.result.archive),'GET',undefined,job.transfer.signal);
-    blob=await response.blob();
-  }finally{job.transfer=null;}
+    // Some proxies do not propagate aborts to a pending read().
+    const aborted=new Promise((_,reject)=>{
+      controller.signal.addEventListener('abort',()=>reject(controller.signal.reason),{once:true});
+    });
+    resetTimer();
+    return await Promise.race([receive(),aborted]);
+  }catch(error){
+    controller.abort();
+    if(stalled)throw new Error('No ZIP data arrived for 30 seconds. Check your connection and try again.');
+    throw error;
+  }finally{
+    clearTimeout(timer);
+    job.transfer=null;
+  }
+}
+async function managedDownload(job){
+  const blob=await readZipDownload(job);
   if(job.cancelled)throw new Error('Cancelled.');
+  assertRuntime(job.ctx);
   const url=URL.createObjectURL(blob);
   try{
     const result=await bridgeDownload({action:'download',url,name:job.result.archive.split('/').pop(),operation:job.id});
@@ -893,6 +1061,7 @@ async function managedDownload(job){
     const key={id:result.id,operation:job.id};
     let cancelSent=false;
     while(true){
+      if(job.downloadUnconfirmed&&cancelSent)break;
       const cancel=job.cancelled&&!cancelSent;
       const status=await bridgeDownload({action:cancel?'cancelJobDownload':'downloadState',...key});
       if(cancel)cancelSent=true;
@@ -927,7 +1096,7 @@ function selectionMutations(records){
 function selectionMessage(message,error=false,errorTarget=null){
   selectionState.message=message;selectionState.error=error;
   const job=[...jobs.values()].find(item=>item.kind==='bulk-delete');
-  if(error&&(!job||job.ctx.kernel.runtime===job.ctx.runtime)){
+  if(error&&(!job||currentRuntime(job.ctx))){
     const target=errorTarget||selectionState.items.values().next().value||job;
     if(target)setStatus({...target,finished:true},'Delete failed',message,true);
   }else if(job?.rows)updateBatchStatuses(job);
@@ -1150,7 +1319,7 @@ function batchRoot(job,path){
 }
 function updateBatchStatuses(job){
   // Do not carry a previous runtime's progress into a new runtime's rows.
-  if(job.ctx.kernel.runtime!==job.ctx.runtime){
+  if(!currentRuntime(job.ctx)){
     for(const row of job.rows.values()){row.badge?.remove();row.badge=null;}
     return;
   }
@@ -1199,8 +1368,8 @@ async function runBulkDelete(explicitTargets=null){
   try{
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/delete_folder.py',deleteSource);
-    await put(ctx,job.dir+'/args.json',JSON.stringify(plan));
+    await stageFile(job,'delete_folder.py',deleteSource);
+    await stageFile(job,'args.json',JSON.stringify(plan));
     assertRuntime(ctx);
     if(job.cancelled){summary='Deletion cancelled before any items were removed.';return;}
     job.terminal.send(`python3 -B ${quote(job.dir+'/delete_folder.py')} --batch ${quote(job.dir+'/args.json')} ${quote(job.dir)}\n`);job.started=true;
