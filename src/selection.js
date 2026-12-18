@@ -18,7 +18,7 @@ function selectionMutations(records){
 function selectionMessage(message,error=false,errorTarget=null){
   selectionState.message=message;selectionState.error=error;
   const job=[...jobs.values()].find(item=>item.kind==='bulk-delete');
-  if(error&&(!job||job.ctx.kernel.runtime===job.ctx.runtime)){
+  if(error&&(!job||currentRuntime(job.ctx))){
     const target=errorTarget||selectionState.items.values().next().value||job;
     if(target)setStatus({...target,finished:true},'Delete failed',message,true);
   }else if(job?.rows)updateBatchStatuses(job);
@@ -241,7 +241,7 @@ function batchRoot(job,path){
 }
 function updateBatchStatuses(job){
   // Do not carry a previous runtime's progress into a new runtime's rows.
-  if(job.ctx.kernel.runtime!==job.ctx.runtime){
+  if(!currentRuntime(job.ctx)){
     for(const row of job.rows.values()){row.badge?.remove();row.badge=null;}
     return;
   }
@@ -290,8 +290,8 @@ async function runBulkDelete(explicitTargets=null){
   try{
     job.terminal=await openTerminal(ctx);
     await request(ctx,'/api/contents/'+encodePath(job.dir),'PUT',{type:'directory'});job.created=true;
-    await put(ctx,job.dir+'/delete_folder.py',deleteSource);
-    await put(ctx,job.dir+'/args.json',JSON.stringify(plan));
+    await stageFile(job,'delete_folder.py',deleteSource);
+    await stageFile(job,'args.json',JSON.stringify(plan));
     assertRuntime(ctx);
     if(job.cancelled){summary='Deletion cancelled before any items were removed.';return;}
     job.terminal.send(`python3 -B ${quote(job.dir+'/delete_folder.py')} --batch ${quote(job.dir+'/args.json')} ${quote(job.dir)}\n`);job.started=true;

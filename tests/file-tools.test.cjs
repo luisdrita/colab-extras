@@ -6,7 +6,7 @@ const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../src/file-tools.js'),'utf8');
 function setup(saved='{}'){
   const stored=[],calls=[];
-  const sandbox={AbortController,jobs:new Map(),localStorage:{getItem:()=>saved,setItem:(k,v)=>stored.push([k,JSON.parse(v)])},
+  const sandbox={...require('../src/core.cjs'),AbortController,Blob,setTimeout,clearTimeout,setStatus:()=>{},jobs:new Map(),localStorage:{getItem:()=>saved,setItem:(k,v)=>stored.push([k,JSON.parse(v)])},
     window:{addEventListener:()=>{}},location:{origin:'https://colab.research.google.com'}};
   vm.createContext(sandbox);vm.runInContext(source,sandbox);
   return {sandbox,stored,calls};
@@ -29,9 +29,9 @@ test('malformed saved preferences use defaults',()=>{
 test('managed downloads use the job id without a recovery result',async()=>{
   const {sandbox}=setup();const calls=[];
   Object.assign(sandbox,{bridgeDownload:async args=>{calls.push(args);return args.action==='download'?{id:42}:{state:'complete'};},
-    request:async()=>({blob:async()=>({})}),encodePath:p=>p.slice(1),
+    request:async()=>new Response('zip'),encodePath:p=>p.slice(1),
     URL:{createObjectURL:()=> 'blob:test',revokeObjectURL:()=>{}},setTimeout:()=>{}});
-  const job={id:'job-uuid',ctx:{},result:{archive:'/content/results.zip'}};
+  const job={id:'job-uuid',ctx:{kernel:{}},result:{size:3,archive:'/content/results.zip'}};
   await sandbox.managedDownload(job);
   assert.equal(calls[0].operation,job.id);assert.equal(job.downloadId,42);
 });
@@ -115,7 +115,7 @@ test('starting the generated bundle leaves native file APIs untouched and starts
 test('managed download waits for a terminal Chrome state and handles cancellation and interruption',async()=>{
   for(const mode of ['complete','cancel','interrupted']){
     const {sandbox}=setup(),calls=[];
-    const job={id:'job',ctx:{},result:{archive:'/content/a.zip'}};
+    const job={id:'job',ctx:{kernel:{}},result:{size:3,archive:'/content/a.zip'}};
     let polls=0;
     Object.assign(sandbox,{
       bridgeDownload:async args=>{
@@ -125,7 +125,7 @@ test('managed download waits for a terminal Chrome state and handles cancellatio
         if(++polls===1||args.action==='cancelJobDownload')return {state:'in_progress'};
         return {state:mode==='complete'?'complete':'interrupted',error:'interrupted'};
       },
-      request:async()=>({blob:async()=>({})}),encodePath:p=>p.slice(1),
+      request:async()=>new Response('zip'),encodePath:p=>p.slice(1),
       URL:{createObjectURL:()=> 'blob:test',revokeObjectURL:()=>{}},setTimeout:()=>{},
       sleep:async()=>{if(mode==='cancel')job.cancelled=true;}
     });
@@ -142,11 +142,66 @@ test('cancelling a managed transfer aborts the ZIP body before Chrome receives i
   let reading,dispatches=0;
   const started=new Promise(resolve=>{reading=resolve;});
   Object.assign(sandbox,{encodePath:path=>path.slice(1),bridgeDownload:async()=>{dispatches++;},
-    request:async(ctx,url,method,body,signal)=>({blob:()=>new Promise((resolve,reject)=>{
+    request:async(ctx,url,method,body,signal)=>({body:{getReader:()=>({read:()=>new Promise((resolve,reject)=>{
       signal.addEventListener('abort',()=>reject(signal.reason),{once:true});reading();
-    })})});
-  const job={ctx:{},result:{archive:'/content/large.zip'}};
+    })})}})});
+  const job={ctx:{kernel:{}},result:{size:3,archive:'/content/large.zip'}};
   const transfer=sandbox.managedDownload(job);
   await started;job.cancelled=true;job.transfer.abort();
   await assert.rejects(transfer,{name:'AbortError'});assert.equal(dispatches,0);
+});
+
+test('tracked ZIP renews the inactivity timer only for data and rejects stalled proxies that ignore abort',async()=>{
+  const {sandbox}=setup();
+  let expire,resets=0,read=0,waiting;
+  const stalled=new Promise(resolve=>{waiting=resolve;});
+  Object.assign(sandbox,{
+    setTimeout:(fn,ms)=>{assert.equal(ms,30000);resets++;expire=fn;return resets;},clearTimeout:()=>{},
+    request:async(ctx,path,method,body,signal,timeout)=>{
+      assert.equal(timeout,null);
+      return {body:{getReader:()=>({read:async()=>{
+        if(++read<=3)return {value:new Uint8Array(read===2?0:1)};
+        waiting();return new Promise(()=>{});
+      }})}};
+    }
+  });
+  const job={ctx:{},result:{size:3,archive:'/content/slow.zip'}};
+  const transfer=sandbox.readZipDownload(job);
+  await stalled;
+  assert.equal(resets,3);
+  expire();
+  await assert.rejects(transfer,/No ZIP data arrived for 30 seconds/);
+  assert.equal(job.transfer,null);
+});
+
+test('a short or unexpectedly growing ZIP never reaches Chrome',async()=>{
+  for(const length of [2,4]){
+    const {sandbox}=setup();
+    sandbox.request=async()=>new Response(new Uint8Array(length));
+    const job={ctx:{},result:{size:3,archive:'/content/changed.zip'}};
+    await assert.rejects(sandbox.managedDownload(job),/Incomplete ZIP|size changed/);
+  }
+});
+
+test('silent Colab or tracked download cannot hold the action lock after cancellation',async()=>{
+  for(const tracked of [false,true]){
+    const {sandbox,job}=automaticDownload({permission:tracked});
+    let expire,begin;
+    const waiting=new Promise(resolve=>{begin=resolve;});
+    const silent=()=>{begin();return new Promise(()=>{});};
+    Object.assign(sandbox,{
+      cancellationGraceMs:15000,
+      setTimeout:(fn,ms)=>{assert.equal(ms,15000);expire=fn;},
+      document:{querySelector:()=>({currentTree:{files:{getFile:async()=>({download:silent})}}})},
+      managedDownload:silent
+    });
+    const transfer=sandbox.downloadArchive(job);
+    await waiting;
+    job.cancelled=true;
+    job.watchDownloadCancel();
+    expire();
+    await assert.rejects(transfer,/cancellation was not confirmed/);
+    assert.ok(job.downloadUnconfirmed);
+    assert.equal(job.watchDownloadCancel,null);
+  }
 });

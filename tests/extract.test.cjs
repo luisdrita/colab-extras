@@ -10,7 +10,7 @@ async function run(options={}){
   const path='/content/results/data.zip',events=[],jobs=new Map();
   const result={state:'extracted',path,destination:'/content/results/data',files:2,folders:1,done:12,total:12};
   const statuses=[...(options.statuses||[result])];
-  const ctx={...core,crypto:webcrypto,jobs,extractSource:'bundled Python',fileOperationsSource:'file tools Python',preferences:{overwrite:false},
+  const ctx={...core,AbortController,setTimeout,clearTimeout,crypto:webcrypto,jobs,extractSource:'bundled Python',fileOperationsSource:'file tools Python',preferences:{overwrite:false},
     setStatus:(job,label,detail,error,progress)=>events.push({type:'status',label,detail,error,progress}),
     finishStatus:(job,label,detail,error)=>{jobs.delete(job.path);events.push({type:'finish',label,detail,error});},
     addMenuItems:()=>{},context:()=>({runtime:'test',kernel:{runtime:'test'}}),

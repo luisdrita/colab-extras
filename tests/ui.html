@@ -90,7 +90,7 @@ const kernel={runtime:state.runtime,runtimeProxy:{createSocket:path=>({
    if(scenario()==='unknown')return response({state:'scanning',done:0,total:0,files:state.ticks});
    if(scenario()==='saving')return response({state:'saving',done:65,total:100,files:3});
    if(scenario()==='slow'||state.ticks<3)return response({state:'compressing',done:Math.min(state.ticks*12,72),total:100,files:state.ticks});
-   return response({state:'ready',archive:state.job.kind==='selection-zip'?'/content/selected-files.zip':state.job.path+'.zip',size:8192,files:3});
+   return response({state:'ready',archive:state.job.kind==='selection-zip'?'/content/selected-files.zip':state.job.path+'.zip',size:state.archiveSize??8192,files:3});
  }
  return response({},404);
 }})};

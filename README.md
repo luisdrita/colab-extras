@@ -2,11 +2,22 @@
 
 # Colab Extras
 
-Export a notebook from **File → Download** as a searchable PDF, offline HTML with expandable code, or Markdown with its figures. In the Files sidebar, drag selected files and folders together into a destination folder, download them as one ZIP, inspect folder sizes, extract archives, or delete a selection.
+See estimated compute-unit usage beside Colab’s RAM and Disk charts. Get a warning if your GPU appears idle or Colab assigns a different model from the one you requested.
 
-**Version 0.15.0 · Chrome 120+ · Independent extension, not affiliated with Google.**
+Use **File → Download** to save a searchable PDF, offline HTML with expandable code, or Markdown with its figures. In **Files**, move a selection into a folder, download it as one ZIP, inspect folder sizes or extract archives.
 
-If a ZIP or extraction status request times out, Colab Extras checks the same job again. A confirmed ZIP starts its requested download once. If Colab still cannot confirm the outcome, the sidebar shows **status unknown**. Refresh Files to check the output before starting the operation again.
+**Version 0.16.3 · Chrome 120+ · Independent extension, not affiliated with Google.**
+
+[What changed since 0.15.0](docs/release-notes-0.16.3.txt) · [Download the release](https://github.com/luisdrita/colab-extras/releases/tag/v0.16.3)
+
+## GPU warnings and compute units
+
+Open **View resources** from the connection menu to see **Compute units** beside Colab’s RAM and Disk plots. The line estimates cumulative account usage since the first valid rate for this connection. Hover for the start time and hourly rate. Colab reports a combined rate across all active sessions. The estimate stops at the last known available balance. If the rate is missing or more than seven minutes old, the graph keeps its history and pauses until a fresh rate arrives. A brief reconnect to the same runtime preserves the graph and original GPU request. Switching runtimes or reloading the tab clears them.
+
+- **GPU mismatch** appears next to the connection button when Colab assigns a different GPU from the specific model you requested. A generic GPU preference triggers no warning.
+- **GPU idle** requires at least five minutes of consecutive zero-utilization readings from every GPU. Checks run only in a visible hosted notebook with one active session, a positive estimated balance and a positive consumption rate. They run roughly once a minute while busy and every 15–25 seconds while checking for continued inactivity. Activity or gaps in readings reset the check. Brief work between samples can go undetected.
+
+Click the warning to see details in **Resources**. The **×** dismisses the current warning. The extension never changes the GPU, stops the runtime or runs a notebook cell. These features rely on Colab exposing the relevant data and do not require new Chrome permissions.
 
 ## Export a notebook as PDF
 
@@ -19,7 +30,7 @@ Choose a format under **File → Download**. Each command starts preparing the f
 - **Download .html** saves one HTML file with its figures, styles and equation fonts embedded. Open it in a browser offline. Click **Code** above an output to expand its source.
 - **Download Markdown with images (.zip)** saves a ZIP containing `README.md` and a `figures/` folder when the notebook contains images. Extract them together or commit them to GitHub in the same directory. Relative links keep plots and attachments alongside the text.
 
-All three exports work with the runtime disconnected. While an export is running, a loading circle appears beside the buttons in the Files sidebar. Hover over the circle or focus it with Tab to cancel. When several formats are exporting, the same control cancels them together. Closing Files keeps the export running. If an export fails or omits an item, its File → Download entry shows the details when you reopen the menu. Exports include static representations of interactive outputs and mark unavailable items. External images must be readable by the browser for embedding. Chrome applies your normal download-location settings.
+All three exports work with the runtime disconnected. While an export is running, a loading circle appears beside the buttons in the Files sidebar. Hover over the circle or focus it with Tab to cancel. When several formats are exporting, the same control cancels them together. Closing Files keeps the export running. If Colab briefly cannot read the notebook, the extension retries automatically. It can also restart an interrupted renderer once before the download begins. If an export fails or omits an item, its File → Download entry shows the details when you reopen the menu. Exports include static representations of interactive outputs and mark unavailable items. External images must be readable by the browser for embedding. Chrome applies your normal download-location settings.
 
 ## Move selected items into a folder
 
@@ -27,7 +38,7 @@ Command-click (Mac) or Ctrl-click (Windows/Linux) to select files or folders in 
 
 ## Download selected as ZIP
 
-Hold **Command** on Mac or **Ctrl** on Windows/Linux and click two or more files or folders in the Files sidebar. Right-click any selected item and choose **Download selected as ZIP (N)**. Colab Extras saves one archive at `/content/selected-files.zip` and starts the download. If that name exists, it uses `selected-files (1).zip`, then `(2)`, and so on.
+Hold **Command** on Mac or **Ctrl** on Windows/Linux and click two or more files or folders in the Files sidebar. Right-click any selected item and choose **Download selected as ZIP (N)**. Colab Extras saves one archive at `/content/selected-files.zip` and downloads it automatically up to 100 MiB. If that name exists, it uses `selected-files (1).zip`, then `(2)`, and so on.
 
 Paths inside the ZIP start at the deepest folder shared by the selected items’ parents. Selecting `runs/a/results.csv` and `runs/b/results.csv` gives you `a/results.csv` and `b/results.csv`. Selecting a folder includes its contents, including hidden files and empty folders. Right-click any participating row and choose **Cancel ZIP** to stop compression.
 
@@ -53,15 +64,17 @@ Archive traversal paths, links, special files, encrypted ZIPs, sparse TAR entrie
 
 ## Automatic downloads
 
-**ZIP and download** is always active: selecting it creates the ZIP and starts the download as soon as the archive is ready. No popup setting is required. Downloads start before sidebar refresh and terminal cleanup. **ZIP only** continues to save the archive without downloading it.
+If a ZIP or extraction status request times out, Colab Extras checks the same job again. If Colab still cannot confirm the outcome, the sidebar shows **status unknown**. Refresh Files to check the output before starting the operation again.
+
+**ZIP and download** and **Download selected as ZIP** start an automatic transfer when the finished archive is **100 MiB or smaller**. Larger archives stay in Colab and Files shows the saved path. The limit applies to the compressed ZIP size. **ZIP only** continues to save archives of any size that the runtime can create.
 
 Without optional download permission, the extension uses Colab's normal download. If permission has already been granted, downloads are automatically tracked and request no Save As dialog. The old tracking toggle is ignored. An unavailable tracking helper falls back to normal download; an uncertain response after a download was dispatched is not retried, to avoid duplicate files.
 
-For tracked ZIP downloads the indicator also waits for Chrome to report completion or interruption. With tracking off, Colab reports its own transfer and browser handoff. The popup's optional tracking button enables cancellation and local-copy management for future tracked downloads. Cancelling a tracked download or deleting its completed local copy does not remove the runtime ZIP. Other downloads and copies outside the browser are unaffected. Large browser downloads may require substantial memory.
+For tracked ZIP downloads, each incoming block restarts a 30-second inactivity timer. A stalled or incomplete transfer leaves the original ZIP in Colab. The indicator also waits for Chrome to report completion or interruption. With tracking off, Colab reports its own transfer and browser handoff. The popup's optional tracking button enables cancellation and local-copy management for future tracked downloads. Cancelling a tracked download or deleting its completed local copy does not remove the runtime ZIP. Other downloads and copies outside the browser are unaffected. Large browser downloads may require substantial memory.
 
 ## Temporary storage and upgrades
 
-Worker scripts and status files use temporary `.colab-folder-zip-*` directories. Extraction uses private temporary staging only for the running operation and cleans it after success. Interrupted operations or rollback conflicts can leave temporary files.
+Worker scripts and status files use temporary `.colab-folder-zip-*` directories. Extraction uses private temporary staging only for the running operation and cleans it after success. Interrupted operations or rollback conflicts can leave temporary files. If a worker fails to confirm cancellation within 15 seconds, Colab Extras gives terminal close and Files refresh up to three more seconds. It then releases the controls and reports the uncertain result. The runtime may still be working. Check Files before retrying.
 
 The extension no longer creates a persistent recovery journal or retains completed-operation backups. Recovery data left by older versions is not automatically deleted during upgrade, so existing user files are preserved.
 

@@ -30,7 +30,7 @@ async function run(options={}){
   const selectionState={items:new Map(targets.map(item=>[item.path,item])),runtime,busy:false};
   let poll=0;
   const results=options.results||plan.map(item=>({path:item.path,deleted:true}));
-  const sandbox={...core,selectionState,jobs:new Map(),crypto:require('node:crypto').webcrypto,
+  const sandbox={...core,AbortController,setTimeout,clearTimeout,selectionState,jobs:new Map(),crypto:require('node:crypto').webcrypto,
     context:()=>ctx,refreshSelection:()=>{},addMenuItems:()=>{},
     setStatus:(job,label,detail,error)=>events.push({path:job.path,label,detail,error,finished:job.finished}),
     selectionMessage:(message,error)=>events.push({message,error}),
@@ -118,7 +118,7 @@ test('Command on Mac and Ctrl on Windows/Linux are the selection modifiers',()=>
 
 test('selecting children replaces selected ancestors without adding unselected siblings',()=>{
   const runtime={},items=new Map();
-  const sandbox={...core,selectionState:{items,runtime,busy:false},jobs:new Map(),
+  const sandbox={...core,AbortController,setTimeout,clearTimeout,selectionState:{items,runtime,busy:false},jobs:new Map(),
     context:()=>({runtime}),refreshSelection:()=>{},clearSelection:()=>items.clear(),filePath:view=>view.file.path};
   vm.createContext(sandbox);
   vm.runInContext(source.slice(source.indexOf('function setSelection'),source.indexOf('function refreshSelection')),sandbox);

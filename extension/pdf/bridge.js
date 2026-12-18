@@ -29,7 +29,16 @@
 
   // Keep one cancellable circle even when several formats are rendering.
   let progress;
-  const sidebarObserver = new MutationObserver(placeProgress);
+  const sidebarObserver = new MutationObserver(() => {
+    // The toolbar can be replaced without affecting an export. Removing
+    // the render frame itself destroys its port without a messageerror.
+    for (const job of [...active.values()]) {
+      if (!job.frame.isConnected || (job.renderer && job.renderer !== job.frame.contentWindow)) {
+        job.recover('The export was interrupted. Try downloading again.');
+      }
+    }
+    placeProgress();
+  });
   function placeProgress() {
     if (!progress) return;
     const pane = document.querySelector('colab-file-browser');
@@ -58,7 +67,7 @@
         for (const job of active.values()) job.finish();
       }, false);
       progress.element.dataset.cfzExportProgress = '';
-      sidebarObserver.observe(document.body, {subtree: true, childList: true});
+      sidebarObserver.observe(document.documentElement, {subtree: true, childList: true});
     }
     const jobs = [...active.values()];
     const label = jobs.map(job => job.status).join(' · ');
@@ -83,7 +92,8 @@
     (row.querySelector('.goog-menuitem-content') || row).append(note);
   }
 
-  function start(format) {
+  function start(format, retried = false) {
+    const notebookPath = location.pathname + location.search;
     const label = {pdf: 'PDF', html: 'HTML', markdown: 'Markdown ZIP'}[format];
     const frame = document.createElement('iframe');
     frame.setAttribute('aria-hidden', 'true');
@@ -91,15 +101,18 @@
     frame.inert = true;
     frame.tabIndex = -1;
     frame.style.cssText = 'position:fixed;left:0;top:0;width:850px;height:900px;opacity:0;pointer-events:none;border:0;z-index:-2147483647';
-    const job = {label, status: 'Preparing ' + label + '…', finish};
+    const job = {label, status: 'Preparing ' + label + '…', frame, finish, recover};
     setMenuNote(format);
     const {port1, port2} = new MessageChannel();
     const snapshot = new MessageChannel();
-    snapshot.port1.onmessage = event => port1.postMessage(event.data);
-    let timer;
-    function finish(message) {
+    snapshot.port1.onmessage = event => {
       if (active.get(format) !== job) return;
-      active.delete(format);
+      clearTimeout(timer);
+      port1.postMessage(event.data);
+    };
+    snapshot.port1.onmessageerror = () => recover('Could not read the notebook. Try downloading again.');
+    let timer;
+    function dispose() {
       clearTimeout(timer);
       snapshot.port1.postMessage('close');
       snapshot.port1.close();
@@ -107,8 +120,24 @@
       port1.close();
       port2.close();
       frame.remove();
+    }
+    function finish(message) {
+      if (active.get(format) !== job) return;
+      active.delete(format);
+      dispose();
       setMenuNote(format, message);
       syncProgress();
+    }
+    function recover(message) {
+      if (active.get(format) !== job) return;
+      if (retried || notebookPath !== location.pathname + location.search) {
+        finish(message);
+        return;
+      }
+      // Only restart before browser handoff. Replace this format's ports
+      // and renderer together, keeping the shared cancel button in place.
+      dispose();
+      start(format, true);
     }
     active.set(format, job);
     syncProgress();
@@ -116,6 +145,13 @@
       if (active.get(format) !== job) return;
       clearTimeout(timer);
       if (data.kind === 'ready') {
+        if (notebookPath !== location.pathname + location.search) {
+          finish('The notebook changed. Start the export again.');
+          return;
+        }
+        // A ready renderer doesn't guarantee that the page received its port.
+        // Bound the handshake only. Large notebooks can render at their own pace.
+        timer = setTimeout(() => recover('Could not read the notebook. Try downloading again.'), 15000);
         window.postMessage({channel: 'colab-extras-pdf-snapshot'}, location.origin, [snapshot.port2]);
         return;
       }
@@ -145,18 +181,24 @@
         setTimeout(() => URL.revokeObjectURL(url), 60000);
       }
     };
-    port1.onmessageerror = () => finish('Could not read the export. Try downloading again.');
+    port1.onmessageerror = () => recover('Could not read the export. Try downloading again.');
+    const startupError = 'Could not start the export. Refresh the notebook and try again.';
     try {
       const url = chrome.runtime.getURL('pdf/export.html');
       frame.addEventListener('load', () => {
         if (active.get(format) !== job) return;
-        frame.contentWindow.postMessage({channel: 'colab-extras-render', format}, new URL(url).origin, [port2]);
+        job.renderer = frame.contentWindow;
+        if (!job.renderer) { recover(startupError); return; }
+        try {
+          job.renderer.postMessage({channel: 'colab-extras-render', format}, new URL(url).origin, [port2]);
+        } catch { recover(startupError); }
       }, {once: true});
-      timer = setTimeout(() => finish('Could not start the export. Refresh the notebook and try again.'), 15000);
+      frame.addEventListener('error', () => recover(startupError), {once: true});
+      timer = setTimeout(() => recover(startupError), 15000);
       frame.src = url;
       document.body.append(frame);
     } catch {
-      finish('Could not start the export. Refresh the notebook and try again.');
+      finish(startupError);
     }
   }
 })();

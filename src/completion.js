@@ -1,9 +1,17 @@
+function discardStaleJobUI(job){
+  if(!job.ctx || currentRuntime(job.ctx))return false;
+  job.badge?.remove();
+  job.fallback?.element.remove();
+  for(const row of (job.rows||job.groupRows)?.values()||[])row.badge?.remove();
+  return true;
+}
+
 // Keep a visible indicator when Colab replaces or removes the last affected row.
 function syncProgressFallback(job){
   const rows=job.rows||job.groupRows;
   const visible=row=>row.badge?.cfzProgress?.element.getClientRects().length>0;
   const hasRow=rows?[...rows.values()].some(visible):visible(job);
-  if(job.finished||hasRow||(job.ctx&&job.ctx.kernel.runtime!==job.ctx.runtime)){
+  if(job.finished||hasRow||(job.ctx&&!currentRuntime(job.ctx))){
     job.fallback?.element.remove();
     return;
   }
@@ -26,10 +34,15 @@ async function refreshJobFiles(job){
   const parents=new Set(affected.map(path=>path.slice(0,path.lastIndexOf('/'))));
   if(job.kind==='move')parents.add(job.path);
   for(const path of parents){
-    if(document.querySelector('colab-file-browser')?.currentTree!==tree||job.ctx.kernel.runtime!==job.ctx.runtime)break;
+    if(document.querySelector('colab-file-browser')?.currentTree!==tree||!currentRuntime(job.ctx))break;
     const view=[...tree.querySelectorAll?.('colab-file-view')||[]].find(v=>filePath(v)===path);
     if(view&&view!==tree.root&&view.isOpen?.())await view.refresh();
   }
+}
+
+async function stageFile(job,name,content){
+  await put(job.ctx,job.dir+'/'+name,content);
+  (job.files??=new Set()).add(name);
 }
 
 async function finishRuntimeWork(job){
@@ -43,12 +56,22 @@ async function finishRuntimeWork(job){
   const warnings=[];
   phase('Finishing…');
   addMenuItems();
-  await job.cancelWrite;
+  if(job.kind!=='move'&&job.cancelled&&job.started&&!job.settled){
+    // A silent runtime may also ignore terminal close and Files refresh.
+    // Give those best-effort requests a shared deadline and keep staging.
+    let timeout;
+    const pending=[Promise.resolve().then(()=>job.terminal?.close())];
+    if(job.kind!=='details'&&currentRuntime(job.ctx))pending.push(refreshJobFiles(job));
+    try{
+      await Promise.race([Promise.allSettled(pending),new Promise(resolve=>{timeout=setTimeout(resolve,3000);})]);
+    }finally{clearTimeout(timeout);}
+    return '';
+  }
   try{await job.terminal?.close();}catch{warnings.push('The job terminal could not be closed.');}
   if(job.settled||(job.created&&!job.started)){
     try{await cleanup(job);}catch{warnings.push('Some temporary job files could not be removed.');}
   }
-  if(job.started&&job.kind!=='details'&&job.ctx.kernel.runtime===job.ctx.runtime){
+  if(job.started&&job.kind!=='details'&&currentRuntime(job.ctx)){
     phase('Updating Files…');
     try{await refreshJobFiles(job);}catch{warnings.push('The Files sidebar could not be updated. Refresh Files.');}
   }

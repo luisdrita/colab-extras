@@ -1,14 +1,16 @@
 # Colab Extras — Privacy policy
 
-Effective 7 December 2026 · Extension version 0.15.0
+Effective 14 December 2026 · Extension version 0.16.3
 
-Colab Extras provides file tools in Google Colab. It does not send your files, notebook contents, or operation data to the developer or an external file-processing service.
+Colab Extras adds resource monitoring, notebook exports and file tools to Google Colab. It does not send your files, notebook contents, or operation data to the developer or an external file-processing service.
 
 ## Information used
 
 PDF, HTML and Markdown exports read the open notebook in browser memory when requested. A temporary extension frame renders cells and their current outputs, including outputs omitted from Drive saves. Readable figures are embedded locally. Linked HTTPS images are requested from their original hosts without credentials or a referrer. Colab Extras generates the file locally and starts an ordinary browser download from the notebook tab. The frame is removed when the file is handed to Chrome, preparation fails or you cancel.
 
 For requested file operations, the extension reads file paths, names, metadata, contents, and results. ZIP creation, extraction, and verification run inside your connected runtime. Native Colab upload, rename and folder-creation APIs are not intercepted or recorded. Selected files and folders can be moved into a folder, downloaded together as one ZIP or deleted as a group. A group move sends the source and destination paths to the connected runtime through the Colab Contents API. The current sidebar location is read in page memory to show a Back to /content shortcut outside the session folder. Sidebar locations, folder expansion, and preference changes are not tracked as history.
+
+While a hosted Colab runtime is connected, Colab Extras reads the requested and assigned accelerator models and Colab’s account usage information. It estimates compute units consumed across active sessions using the reported hourly rate. When a visible notebook has a single active GPU session with a positive balance and usage rate, the extension checks GPU utilization through the connected runtime’s resource report. Automatic checks run roughly once a minute while busy and every 15–25 seconds when checking for continued inactivity. The usage graph and warning state stay in tab memory, survive brief reconnects to the same runtime and clear when the runtime changes or the tab reloads. No usage history is sent to the developer or stored on disk.
 
 The extension does not collect unrelated browsing history, passwords, keystrokes, analytics, advertising identifiers, or payment information. It does not require an extension account.
 
@@ -20,7 +22,7 @@ Upgrading does not automatically delete recovery data created by older versions.
 
 ## Optional browser downloads
 
-ZIP and download starts automatically after archive creation, without an activation setting. Without optional downloads permission, it uses Colab's normal download. When the optional permission has been granted, the extension uses Chrome's downloads API to create and track its own ZIP downloads automatically. Chrome asks for the downloads permission only if you choose to enable optional tracking in the popup.
+Both ZIP download actions automatically transfer finished archives up to 100 MiB. Larger ZIPs remain in the runtime. Without optional downloads permission, it uses Colab's normal download. When the optional permission has been granted, the extension uses Chrome's downloads API to create and track its own ZIP downloads automatically. Chrome asks for the downloads permission only if you choose to enable optional tracking in the popup.
 
 For each ZIP it tracks, the extension stores the Chrome download ID, originating tab ID, operation ID, filename and timestamp in Chrome extension local storage. The tab and operation IDs link status checks and cancellation requests to the job that started the download. The extension checks download status while the action is running. The popup also checks the status and local path when displaying tracked downloads. The popup can cancel a tracked download or, after confirmation, permanently remove its local file. It does not manage downloads created by other extensions or other untracked downloads. Webpages cannot request local-file removal through the extension's message bridge. Download records remain until extension storage is cleared or the extension is uninstalled.
 
@@ -32,7 +34,7 @@ The required `storage` permission stores metadata for the extension's own option
 
 ## Choices and limitations
 
-You choose which actions to run. Extraction creates a folder named after the archive and numbers it if the name is already taken. The popup can enable replacement of matching files inside the archive-named folder. Failed or cancelled extraction attempts rollback of the running operation while preserving later changes. Extension runtime file and folder deletion, including bulk deletion, starts immediately without a confirmation dialog. Deletion is permanent and does not use Trash. File selections are held in page memory for the connected runtime and are not stored as history. Completed operations cannot be reversed through the extension.
+You choose which file operations to run. Extraction creates a folder named after the archive and numbers it if the name is already taken. The popup can enable replacement of matching files inside the archive-named folder. Failed or cancelled extraction attempts rollback of the running operation while preserving later changes. Extension runtime file and folder deletion, including bulk deletion, starts immediately without a confirmation dialog. Deletion is permanent and does not use Trash. File selections are held in page memory for the connected runtime and are not stored as history. Completed operations cannot be reversed through the extension.
 
 You can disable or uninstall Colab Extras in Chrome. The developer receives none of the operation data. Chrome Web Store may provide aggregate installation statistics and feedback that you submit.
 

@@ -47,6 +47,7 @@ const path = require('node:path');
     await page.goto(url);
     const bytes = [80, 75, 5, 6, ...Array(18).fill(0)]; // Empty ZIP.
     await page.evaluate(data => {
+      state.archiveSize = data.length;
       const xhr = kernel.getKernelXhr();
       const fetch = xhr.fetch.bind(xhr);
       xhr.fetch = (url, options) => url === '/files/content/results.zip'
