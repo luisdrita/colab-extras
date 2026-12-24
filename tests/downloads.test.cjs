@@ -71,3 +71,41 @@ test('only the originating tab and job can observe or cancel its tracked downloa
   items.get(id).state='complete';
   assert.equal((await send({...key,action:'downloadState'})).result.state,'complete');
 });
+
+test('download recovery requires one exact tab, operation, name, extension and blob URL',async()=>{
+  const {send,items,calls}=harness();
+  const recovery={...download,action:'recoverDownload',expectedBytes:555};
+  assert.ok((await send(recovery)).error);
+  const {id}=(await send(download)).result;
+  const item=items.get(id);
+  item.url=download.url;
+  assert.equal((await send(recovery)).result.id,id);
+  assert.equal((await send(recovery)).result.verified,undefined);
+  assert.ok((await send(recovery,false,2)).error);
+  for(const key of ['url','name','operation'])assert.ok((await send({...recovery,[key]:'other'})).error);
+  item.byExtensionId='other';
+  assert.ok((await send(recovery)).error);
+  item.byExtensionId='extension-id';
+  assert.equal(calls.length,1);
+  await send(download);
+  assert.ok((await send(recovery)).error);
+});
+test('automatic verification requires a complete matching file in this tab and operation',async()=>{
+  const {send,items}=harness();
+  const {id}=(await send(download)).result;
+  const query={action:'downloadState',id,operation:download.operation,expectedBytes:4242};
+  const item=items.get(id);
+  Object.assign(item,{fileSize:4242,bytesReceived:4242});
+  assert.equal((await send(query)).result.verified,true);
+  for(const [key,value] of Object.entries({exists:false,fileSize:-1,bytesReceived:4241,error:'FILE_FAILED'})){
+    const before=item[key];item[key]=value;
+    assert.ok((await send(query)).error);
+    item[key]=before;
+  }
+  for(const state of ['in_progress','interrupted']){
+    item.state=state;
+    assert.equal((await send(query)).result.verified,undefined);
+  }
+  assert.ok((await send(query,false,2)).error);
+  assert.ok((await send({...query,operation:'wrong'})).error);
+});

@@ -6,9 +6,21 @@ See estimated compute-unit usage beside Colab’s RAM and Disk charts. Get a war
 
 Use **File → Download** to save a searchable PDF, offline HTML with expandable code, or Markdown with its figures. In **Files**, move a selection into a folder, download it as one ZIP, inspect folder sizes or extract archives.
 
-**Version 0.16.3 · Chrome 120+ · Independent extension, not affiliated with Google.**
+**Version 0.18.5 · Chrome 120+ · Independent extension, not affiliated with Google.**
 
-[What changed since 0.15.0](docs/release-notes-0.16.3.txt) · [Download the release](https://github.com/luisdrita/colab-extras/releases/tag/v0.16.3)
+## Download outputs and disconnect when cells finish
+
+1. Save anything you need to keep. **Releasing a hosted runtime permanently deletes its local state.** Keep the notebook tab open and wait for any background writers or other users of the runtime to finish.
+2. Connect to a runtime. In the Colab Extras popup, choose **Enable optional download tracking** once so Chrome can confirm the saved ZIP.
+3. Check **ZIP, download & disconnect** next to **Run all** while a cell or group of cells is executing. If the notebook is idle, check it before starting a single cell, a selection or the whole notebook. The checkbox applies once. Unchecking it cancels automation and lets the notebook continue normally.
+
+A **10-second countdown** starts when the last queued cell finishes successfully. The ring replaces the checkbox next to **Run all** and stays there through ZIP creation, download and verification, even with Files closed. Starting another cell during the countdown resets the timer to 10 seconds when the new work succeeds. Hover over the ring and click the X during the countdown to cancel before any ZIP is created.
+
+At zero, Colab Extras creates and downloads a ZIP of files created or changed under `/content` since the first participating cell started. This includes files written before you checked the box. It uses runtime file timestamps, so changes from other processes during the same interval can be included. Hidden paths, links, mounted drives, `drive`, `sample_data` and inline cell displays are excluded. Write results to visible files to include them. The ZIP preserves relative paths and uses a numbered name if `outputs.zip` already exists.
+
+Colab Extras checks the archive against the runtime digest and waits for Chrome to confirm the saved file and byte count. It rechecks files, execution, the runtime session and the download before releasing the hosted runtime. There is only one countdown. Failed, interrupted or incomplete runs, empty output sets, ZIPs above 100 MiB and unconfirmed downloads leave the runtime connected. No notebook cells are added or run by the extension.
+
+Local Jupyter support requires an isolated terminal starting in the server root, a `content/` folder there, Python 3 and Contents API access to hidden staging folders. For a local runtime the extension disconnects the notebook and leaves the Jupyter server running.
 
 ## GPU warnings and compute units
 
@@ -17,7 +29,7 @@ Open **View resources** from the connection menu to see **Compute units** beside
 - **GPU mismatch** appears next to the connection button when Colab assigns a different GPU from the specific model you requested. A generic GPU preference triggers no warning.
 - **GPU idle** requires at least five minutes of consecutive zero-utilization readings from every GPU. Checks run only in a visible hosted notebook with one active session, a positive estimated balance and a positive consumption rate. They run roughly once a minute while busy and every 15–25 seconds while checking for continued inactivity. Activity or gaps in readings reset the check. Brief work between samples can go undetected.
 
-Click the warning to see details in **Resources**. The **×** dismisses the current warning. The extension never changes the GPU, stops the runtime or runs a notebook cell. These features rely on Colab exposing the relevant data and do not require new Chrome permissions.
+Click the warning to see details in **Resources**. The **×** dismisses the current warning. The GPU warnings never change the accelerator, run cells or stop the runtime. These features rely on Colab exposing the relevant data and do not require new Chrome permissions.
 
 ## Export a notebook as PDF
 
@@ -68,7 +80,7 @@ If a ZIP or extraction status request times out, Colab Extras checks the same jo
 
 **ZIP and download** and **Download selected as ZIP** start an automatic transfer when the finished archive is **100 MiB or smaller**. Larger archives stay in Colab and Files shows the saved path. The limit applies to the compressed ZIP size. **ZIP only** continues to save archives of any size that the runtime can create.
 
-Without optional download permission, the extension uses Colab's normal download. If permission has already been granted, downloads are automatically tracked and request no Save As dialog. The old tracking toggle is ignored. An unavailable tracking helper falls back to normal download; an uncertain response after a download was dispatched is not retried, to avoid duplicate files.
+Without optional download permission, the two Files actions use Colab's normal download. If permission has already been granted, downloads are automatically tracked and request no Save As dialog. The old tracking toggle is ignored. An unavailable tracking helper falls back to normal download; an uncertain response after a download was dispatched is not retried, to avoid duplicate files.
 
 For tracked ZIP downloads, each incoming block restarts a 30-second inactivity timer. A stalled or incomplete transfer leaves the original ZIP in Colab. The indicator also waits for Chrome to report completion or interruption. With tracking off, Colab reports its own transfer and browser handoff. The popup's optional tracking button enables cancellation and local-copy management for future tracked downloads. Cancelling a tracked download or deleting its completed local copy does not remove the runtime ZIP. Other downloads and copies outside the browser are unaffected. Large browser downloads may require substantial memory.
 

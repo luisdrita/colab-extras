@@ -21,9 +21,32 @@ window.addEventListener('message',event=>{
   try{window.postMessage({channel:'colab-extras-preferences-result',id,result:preferencesRequest(args)},location.origin);}
   catch(error){window.postMessage({channel:'colab-extras-preferences-result',id,error:error.message},location.origin);}
 });
-function bridgeDownload(args,timeoutMs=30000){
+class DownloadConfirmationTimeout extends Error {}
+async function bridgeDownload(args,timeoutMs=30000){
+  try{return await sendDownloadRequest(args,timeoutMs);}
+  catch(error){
+    if(!(error instanceof DownloadConfirmationTimeout))throw error;
+    // Chrome may have saved the ZIP even though its acknowledgement was
+    // delayed. Only retry a read. Never dispatch a second download.
+    if(args.action==='download')return sendDownloadRequest({...args,action:'recoverDownload'},45000);
+    if(args.action==='downloadState')return sendDownloadRequest(args,45000);
+    throw error;
+  }
+}
+function sendDownloadRequest(args,timeoutMs){
   return new Promise((resolve,reject)=>{
     const id=crypto.randomUUID();
+    // For shutdown decisions only accept a reply on this request's own port.
+    if(args.expectedBytes!==undefined){
+      const {port1,port2}=new MessageChannel();
+      const timer=setTimeout(()=>{port1.close();reject(new DownloadConfirmationTimeout('Download confirmation timed out.'));},timeoutMs);
+      port1.onmessage=({data})=>{
+        clearTimeout(timer);port1.close();
+        data.error?reject(new Error(data.error)):resolve(data.result);
+      };
+      window.postMessage({channel:'colab-extras-main',id,args},location.origin,[port2]);
+      return;
+    }
     const listener=event=>{
       if(event.source!==window||event.origin!==location.origin||event.data?.channel!=='colab-extras-isolated'||event.data.id!==id)return;
       window.removeEventListener('message',listener);clearTimeout(timer);
@@ -66,6 +89,7 @@ async function transferArchive(job){
     await managedDownload(job);
     return;
   }
+  if(job.requireConfirmation)throw new Error('Chrome download tracking is required.');
   const files=document.querySelector('colab-file-browser')?.currentTree?.files;
   if(!files?.getFile)throw new Error('ZIP saved, but Colab file download is unavailable. Refresh Colab and try again.');
   const file=await files.getFile(job.result.archive);
@@ -88,6 +112,23 @@ async function readZipDownload(job){
     timer=setTimeout(()=>{stalled=true;controller.abort();},30000);
   }
   async function receive(){
+    if(job.requireConfirmation&&job.ctx.runtime.kind==='local'){
+      const path='/api/contents/'+encodePath(job.result.archive)+'?content=1&format=base64';
+      const response=await request(job.ctx,path,'GET',undefined,controller.signal,null);
+      const {format,content}=await response.json();
+      controller.signal.throwIfAborted();
+      if(format!=='base64'||typeof content!=='string'||content.length>job.result.size*1.5+8)
+        throw new Error('Unexpected local ZIP data.');
+      const bytes=atob(content);
+      if(bytes.length!==job.result.size)throw new Error('Incomplete ZIP transfer.');
+      const chunks=[];
+      for(let start=0;start<bytes.length;start+=65536){
+        const block=new Uint8Array(Math.min(bytes.length-start,65536));
+        for(let i=0;i<block.length;i++)block[i]=bytes.charCodeAt(start+i);
+        chunks.push(block);
+      }
+      return new Blob(chunks,{type:'application/zip'});
+    }
     const response=await request(job.ctx,'/files/'+encodePath(job.result.archive),'GET',undefined,controller.signal,null);
     controller.signal.throwIfAborted();
     if(!response.body?.getReader)throw new Error('Colab did not return a ZIP stream.');
@@ -131,20 +172,30 @@ async function readZipDownload(job){
 }
 async function managedDownload(job){
   const blob=await readZipDownload(job);
+  if(job.requireConfirmation){
+    const hash=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
+    const hex=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('');
+    if(hex!==job.result.sha256)throw new Error('The downloaded ZIP does not match the runtime copy.');
+  }
   if(job.cancelled)throw new Error('Cancelled.');
   assertRuntime(job.ctx);
   const url=URL.createObjectURL(blob);
   try{
-    const result=await bridgeDownload({action:'download',url,name:job.result.archive.split('/').pop(),operation:job.id});
+    const verification=job.requireConfirmation?{expectedBytes:blob.size}:{};
+    const result=await bridgeDownload({action:'download',url,name:job.result.archive.split('/').pop(),operation:job.id,...verification});
     job.downloadId=result.id;
-    const key={id:result.id,operation:job.id};
+    const key={id:result.id,operation:job.id,...verification};
     let cancelSent=false;
     while(true){
       if(job.downloadUnconfirmed&&cancelSent)break;
       const cancel=job.cancelled&&!cancelSent;
       const status=await bridgeDownload({action:cancel?'cancelJobDownload':'downloadState',...key});
       if(cancel)cancelSent=true;
-      if(status.state==='complete')break;
+      if(status.state==='complete'){
+        if(job.requireConfirmation&&status.verified!==true)throw new Error('The saved ZIP is unconfirmed.');
+        job.downloadConfirmed=status.verified===true;
+        break;
+      }
       if(status.state==='interrupted')throw new Error(status.error||'Chrome interrupted the download.');
       if(status.state!=='in_progress')throw new Error('Chrome could not confirm the download status.');
       await sleep(500);

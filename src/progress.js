@@ -12,15 +12,20 @@ function createCancelIcon(){
 
 function createProgress(label,onCancel,cancelOnToolbarHover=true){
   const element=document.createElement('span');element.dataset.cfzProgress='';
+  const hover=':hover:not([data-wait-hover])';
 
   const shadow=element.attachShadow({mode:'open'});
   const style=document.createElement('style');style.textContent=`
     ${cancelIconStyle}
     :host{position:relative;display:inline-flex;width:20px;height:20px;flex:0 0 20px;vertical-align:middle}
+    :host([data-countdown]){width:28px;height:28px;flex-basis:28px;align-self:center}
+    .seconds{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;color:var(--colab-primary-text-color,inherit);font:500 12px/1 "Google Sans",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+    :host([data-countdown]${hover}) .seconds,:host(:focus-within) .seconds{visibility:hidden}
+    :host([data-countdown]${hover}) svg,:host([data-countdown]:focus-within) svg{visibility:hidden}
     button{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:26px;height:26px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:transparent;color:var(--colab-primary-text-color,inherit);cursor:pointer;opacity:0;pointer-events:none}
-    :host(:hover) button,:host-context(.file-title-row:hover) button,${cancelOnToolbarHover?':host-context(.file-tree-buttons:hover) button,':''}:host-context([data-cfz-content-shortcut]:hover) button,:host-context(.status-row:hover) button,button:focus-visible{opacity:1;pointer-events:auto}
+    :host(${hover}) button,:host-context(.file-title-row:hover) button,${cancelOnToolbarHover?':host-context(.file-tree-buttons:hover) button,':''}:host-context([data-cfz-content-shortcut]:hover) button,:host-context(.status-row:hover) button,button:focus-visible{opacity:1;pointer-events:auto}
     button:focus-visible{outline:2px solid var(--colab-primary-color,#1a73e8);outline-offset:1px}
-    @media(hover:none){button{opacity:1;pointer-events:auto}}
+    @media(hover:none){:host(:not([data-countdown])) button{opacity:1;pointer-events:auto}:host([data-countdown]) button{pointer-events:auto}}
     button[hidden]{display:none}
     svg{color:var(--colab-primary-color,#1a73e8);display:block;width:100%;height:100%;overflow:visible;transform:rotate(-90deg)}
     circle{fill:none;stroke:currentColor;stroke-width:2;transform-origin:center}
@@ -56,7 +61,18 @@ function createProgress(label,onCancel,cancelOnToolbarHover=true){
     shadow.append(button);
   }
   const arc=svg.lastElementChild;
-  const update=(label,fraction=null,cancellable=true,cancelLabel='Cancel action')=>{
+  let seconds;
+  const update=(label,fraction=null,cancellable=true,cancelLabel='Cancel action',remaining=null)=>{
+    if(remaining!==null){
+      if(!seconds){
+        seconds=document.createElement('span');seconds.className='seconds';
+        seconds.setAttribute('aria-hidden','true');shadow.append(seconds);
+        element.setAttribute('data-countdown','');
+      }
+      if(seconds.textContent!==String(remaining))seconds.textContent=String(remaining);
+    }else if(seconds){
+      seconds.remove();seconds=null;element.removeAttribute('data-countdown');
+    }
     if(onCancel){button.title=cancelLabel;button.setAttribute('aria-label',cancelLabel);}
     button.hidden=!cancellable;
     const known=typeof fraction==='number'&&Number.isFinite(fraction);

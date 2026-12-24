@@ -1,6 +1,7 @@
-import errno, json, os, pathlib, signal, stat, sys, time, zipfile
+import errno, hashlib, json, os, pathlib, re, signal, stat, sys, time, zipfile
 
 selection = sys.argv[1] == '--selection'
+outputs = sys.argv[1] == '--outputs'
 job = pathlib.Path(sys.argv[2]).absolute()
 status = job / 'status.json'
 partial = job / 'archive.partial'
@@ -21,6 +22,70 @@ def check_cancelled():
 
 def walk_error(error):
     raise error
+
+def mount_points():
+    # Linux also supports bind mounts of individual files and same-device
+    # directories. Match actual mount paths, including escaped whitespace.
+    if not sys.platform.startswith('linux'):
+        return set()
+    with open('/proc/self/mountinfo', 'rb') as stream:
+        return {pathlib.Path(os.fsdecode(re.sub(rb'\\([0-7]{3})',
+                lambda m: bytes([int(m[1], 8)]), line.split()[4]))) for line in stream}
+
+def inventory():
+    """Regular output files only. Do not follow links or enter mounted drives."""
+    root = job.parent
+    device = root.stat().st_dev
+    mounts = mount_points()
+    result = {}
+    last_progress = time.monotonic()
+    def scan(folder):
+        nonlocal last_progress
+        check_cancelled()
+        with os.scandir(folder) as listing:
+            for entry in listing:
+                if time.monotonic() - last_progress >= 2:
+                    check_cancelled()
+                    report(state='scanning', files=len(result))
+                    last_progress = time.monotonic()
+                if entry.name.startswith('.') or (folder == root and entry.name in ('drive', 'sample_data')):
+                    continue
+                path = folder / entry.name
+                if path in mounts:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    if info.st_dev == device and not os.path.ismount(path):
+                        scan(path)
+                # Hosted Colab can report different device numbers for
+                # ordinary files and directories on the same overlay.
+                elif stat.S_ISREG(info.st_mode):
+                    result[path.relative_to(root).as_posix()] = [
+                        info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    scan(root)
+    return result
+
+def fingerprint(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+def output_sources():
+    elapsed_ms = int(sys.argv[3])
+    # archive.py was uploaded immediately before measuring elapsed time.
+    # Use the runtime clock and allow for filesystem timestamp granularity.
+    # ctime also captures files copied with their original mtime preserved.
+    anchor = (job / 'archive.py').stat().st_mtime_ns
+    since = anchor - (elapsed_ms + 100) * 1_000_000
+    if elapsed_ms < 0 or since <= 0:
+        raise ValueError('Invalid output time range.')
+    current = inventory()
+    sources = {job.parent / name: False for name in sorted(current) if current[name][3] >= since}
+    if not sources:
+        raise ValueError('No new or modified output files in /content.')
+    return current, sources
+
+def check_outputs(expected):
+    if fingerprint(inventory()) != expected:
+        raise RuntimeError('Files changed after the run. Review your outputs before disconnecting.')
 
 def selected_sources():
     root = job.parent
@@ -124,14 +189,26 @@ signal.signal(signal.SIGINT, cancel)
 if hasattr(signal, 'SIGHUP'):
     signal.signal(signal.SIGHUP, cancel)
 try:
-    os.nice(10)
+    # Local Jupyter servers use a relative staging path. Leave those terminal
+    # processes at the server's priority so the short control scans can finish.
+    if pathlib.Path(sys.argv[2]).is_absolute():
+        os.nice(10)
 except (AttributeError, OSError):
     pass
 try:
     job.mkdir(mode=0o700, parents=True, exist_ok=True)
     (job / 'pid').write_text(str(os.getpid()))
     report(state='scanning')
-    if selection:
+    if sys.version_info < (3, 8):
+        raise RuntimeError('The Jupyter terminal needs Python 3.8 or newer for ZIP files.')
+    if sys.argv[1] == '--verify':
+        check_outputs(sys.argv[3])
+        report(state='verified', fingerprint=sys.argv[3])
+        sys.exit(0)
+    if outputs:
+        current, sources = output_sources()
+        base, stem = job.parent, job.parent / 'outputs'
+    elif selection:
         sources = selected_sources()
         base = pathlib.Path(os.path.commonpath([p.parent for p in sources]))
         stem = job.parent / 'selected-files'
@@ -146,6 +223,8 @@ try:
     total = 0
     for source, is_directory in sources.items():
         for p, st in archive_entries(source, is_directory):
+            if outputs and (p != source or not stat.S_ISREG(st.st_mode)):
+                raise ValueError('Output changed during scanning: ' + str(p))
             if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
                 raise ValueError('Cannot archive special file: ' + str(p))
             entries.append((p, st))
@@ -192,13 +271,37 @@ try:
                     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise RuntimeError('File changed during compression: ' + str(p))
                 count += 1
+    extra = {}
+    if outputs:
+        check_outputs(fingerprint(current))
+        with partial.open('rb') as data:
+            digest = hashlib.sha256()
+            last_progress = time.monotonic()
+            while True:
+                check_cancelled()
+                block = data.read(1024 * 1024)
+                if not block: break
+                digest.update(block)
+                if time.monotonic() - last_progress >= 2:
+                    report(state='scanning', files=count)
+                    last_progress = time.monotonic()
+            extra['sha256'] = digest.hexdigest()
     saved = publish_archive(partial, stem)
     partial.unlink(missing_ok=True)
-    report(state='ready', archive=str(saved), size=saved.stat().st_size, done=done, total=total, files=count)
+    if outputs:
+        info = saved.lstat()
+        current[saved.name] = [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        extra['fingerprint'] = fingerprint(current)
+    report(state='ready', archive='/content/' + saved.name if outputs else str(saved),
+           size=saved.stat().st_size, done=done, total=total, files=count, **extra)
+except SystemExit:
+    raise
 except BaseException as exc:
-    try: partial.unlink(missing_ok=True)
+    # The terminal can use an older interpreter than the notebook kernel.
+    # Cleanup must not hide an error or leave a stale "scanning" status.
+    try: partial.unlink()
     except OSError: pass
     report(state='cancelled' if isinstance(exc, InterruptedError) else 'error', error=str(exc))
 finally:
-    try: (job / 'pid').unlink(missing_ok=True)
+    try: (job / 'pid').unlink()
     except OSError: pass

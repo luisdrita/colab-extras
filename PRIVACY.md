@@ -1,12 +1,14 @@
 # Colab Extras — Privacy policy
 
-Effective 14 December 2026 · Extension version 0.16.3
+Effective 19 December 2026 · Extension version 0.18.5
 
 Colab Extras adds resource monitoring, notebook exports and file tools to Google Colab. It does not send your files, notebook contents, or operation data to the developer or an external file-processing service.
 
 ## Information used
 
 PDF, HTML and Markdown exports read the open notebook in browser memory when requested. A temporary extension frame renders cells and their current outputs, including outputs omitted from Drive saves. Readable figures are embedded locally. Linked HTTPS images are requested from their original hosts without credentials or a referrer. Colab Extras generates the file locally and starts an ordinary browser download from the notebook tab. The frame is removed when the file is handed to Chrome, preparation fails or you cancel.
+
+When you enable ZIP, download & disconnect for the current or next group of cells, Colab Extras compares code cells, execution results, queue state and runtime identity in the notebook tab. When execution finishes successfully, a 10-second countdown begins. At zero, it uses a temporary inventory of local file paths, sizes and timestamps to archive visible files created or changed in /content since the first participating cell started. Files written before the checkbox was selected and concurrent changes by other processes may be included. It excludes hidden paths, symbolic links, mounted drives, drive and sample_data. The extension verifies the ZIP digest in memory and checks the Chrome download status and byte count before releasing the hosted runtime. Releasing it permanently removes local files and variables, including items outside the ZIP. To cancel before release, uncheck the box while cells run or click the X on the progress ring afterward. Local Jupyter servers are disconnected without being shut down.
 
 For requested file operations, the extension reads file paths, names, metadata, contents, and results. ZIP creation, extraction, and verification run inside your connected runtime. Native Colab upload, rename and folder-creation APIs are not intercepted or recorded. Selected files and folders can be moved into a folder, downloaded together as one ZIP or deleted as a group. A group move sends the source and destination paths to the connected runtime through the Colab Contents API. The current sidebar location is read in page memory to show a Back to /content shortcut outside the session folder. Sidebar locations, folder expansion, and preference changes are not tracked as history.
 
@@ -22,13 +24,13 @@ Upgrading does not automatically delete recovery data created by older versions.
 
 ## Optional browser downloads
 
-Both ZIP download actions automatically transfer finished archives up to 100 MiB. Larger ZIPs remain in the runtime. Without optional downloads permission, it uses Colab's normal download. When the optional permission has been granted, the extension uses Chrome's downloads API to create and track its own ZIP downloads automatically. Chrome asks for the downloads permission only if you choose to enable optional tracking in the popup.
+The two Files sidebar ZIP download actions automatically transfer finished archives up to 100 MiB. Larger ZIPs remain in the runtime. ZIP, download & disconnect requires optional download tracking. Without this permission, the Files sidebar uses Colab's normal download. When the optional permission has been granted, the extension uses Chrome's downloads API to create and track its own ZIP downloads automatically. Chrome asks for the downloads permission only if you choose to enable optional tracking in the popup.
 
 For each ZIP it tracks, the extension stores the Chrome download ID, originating tab ID, operation ID, filename and timestamp in Chrome extension local storage. The tab and operation IDs link status checks and cancellation requests to the job that started the download. The extension checks download status while the action is running. The popup also checks the status and local path when displaying tracked downloads. The popup can cancel a tracked download or, after confirmation, permanently remove its local file. It does not manage downloads created by other extensions or other untracked downloads. Webpages cannot request local-file removal through the extension's message bridge. Download records remain until extension storage is cleared or the extension is uninstalled.
 
 ## Processing and access
 
-The interface runs on `https://colab.research.google.com/`. Runtime operations use bundled scripts and independent Jupyter terminals on the same Colab virtual machine; they do not add or execute notebook cells. The extension uses the runtime connection and mounted-drive access already granted to Colab, without creating a separate credential store. Google processes information under its own terms and [privacy policy](https://policies.google.com/privacy).
+The interface runs on `https://colab.research.google.com/`. File operations use bundled scripts and independent Jupyter terminals on the connected runtime. ZIP, download & disconnect observes the cells you run using Colab’s normal controls. The extension uses the runtime connection and mounted-drive access already granted to Colab, without creating a separate credential store. Google processes information under its own terms and [privacy policy](https://policies.google.com/privacy).
 
 The required `storage` permission stores metadata for the extension's own optional downloads. The `downloads` permission is optional and is used only for the management described above. No remote executable code is downloaded by the extension.
 

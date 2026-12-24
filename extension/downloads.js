@@ -17,11 +17,29 @@ chrome.runtime.onMessage.addListener((args,sender,reply)=>{
       await chrome.storage.local.set({downloads:records});
       return {id};
     }
+    if(fromColab&&args.action==='recoverDownload'){
+      const matches=records.filter(r=>r.tabId===sender.tab.id&&r.operation===args.operation);
+      if(matches.length!==1||matches[0].name!==args.name)
+        throw new Error('Chrome could not identify the original download.');
+      const [item]=await chrome.downloads.search({id:matches[0].id});
+      if(!item||item.byExtensionId!==chrome.runtime.id||!item.url||item.url!==args.url)
+        throw new Error('Chrome could not match the original ZIP.');
+      // This only restores the handle. The caller must still check the
+      // browser's terminal state, existence and exact byte count.
+      return {id:matches[0].id};
+    }
     if(fromColab&&['downloadState','cancelJobDownload'].includes(args.action)){
       const record=records.find(item=>item.id===args.id&&item.tabId===sender.tab.id&&item.operation===args.operation);
       const [item]=record?await chrome.downloads.search({id:record.id}):[];
       if(!item||item.byExtensionId!==chrome.runtime.id)throw new Error('Could not confirm the Chrome download status.');
       if(args.action==='cancelJobDownload'&&item.state==='in_progress')await chrome.downloads.cancel(record.id);
+      if(args.expectedBytes!==undefined&&item.state==='complete'){
+        if(!Number.isSafeInteger(args.expectedBytes)||args.expectedBytes<=0||item.exists!==true||
+           item.error||item.fileSize!==args.expectedBytes||item.bytesReceived!==args.expectedBytes){
+          throw new Error('Chrome could not verify the saved ZIP file.');
+        }
+        return {state:'complete',verified:true};
+      }
       return {state:item.state,error:item.error};
     }
     if(!fromPopup)throw new Error('Manage local files from the extension popup.');
