@@ -8,6 +8,7 @@ function discardStaleJobUI(job){
 
 // Keep a visible indicator when Colab replaces or removes the last affected row.
 function syncProgressFallback(job){
+  if(job.kind==='outputs')return syncRunProgress(job);
   const rows=job.rows||job.groupRows;
   const visible=row=>row.badge?.cfzProgress?.element.getClientRects().length>0;
   const hasRow=rows?[...rows.values()].some(visible):visible(job);

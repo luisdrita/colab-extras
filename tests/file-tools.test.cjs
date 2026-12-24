@@ -137,6 +137,39 @@ test('managed download waits for a terminal Chrome state and handles cancellatio
   }
 });
 
+test('a late Chrome handoff and a late status read are recovered without redownloading',async()=>{
+  const {sandbox}=setup(),actions=[];
+  const {webcrypto,createHash}=require('node:crypto');
+  const job={id:'op',ctx:{kernel:{}},requireConfirmation:true,
+    result:{archive:'/content/outputs.zip',size:3,sha256:createHash('sha256').update('zip').digest('hex')}};
+  const Timeout=vm.runInContext('DownloadConfirmationTimeout',sandbox);
+  Object.assign(sandbox,{crypto:webcrypto,readZipDownload:async()=>new Blob(['zip']),setTimeout:()=>{},
+    URL:{createObjectURL:()=> 'blob:test',revokeObjectURL:()=>{}},
+    sendDownloadRequest:async args=>{
+      actions.push(args.action);
+      assert.equal(args.operation,'op');assert.equal(args.expectedBytes,3);
+      if(args.action==='download'||actions.length===3)throw new Timeout();
+      if(args.action==='recoverDownload'){
+        assert.equal(args.url,'blob:test');assert.equal(args.name,'outputs.zip');return {id:77};
+      }
+      assert.equal(args.id,77);return {state:'complete',verified:true};
+    }
+  });
+  await sandbox.managedDownload(job);
+  assert.equal(job.downloadId,77);assert.equal(job.downloadConfirmed,true);
+  assert.deepEqual(actions,['download','recoverDownload','downloadState','downloadState']);
+});
+test('confirmation recovery stops after one recheck and never retries a rejection',async()=>{
+  const {sandbox}=setup();
+  const Timeout=vm.runInContext('DownloadConfirmationTimeout',sandbox);
+  for(const [action,error,count] of [['download',new Timeout(),2],['downloadState',new Timeout(),2],
+      ['downloadState',Error('wrong size'),1],['cancelJobDownload',new Timeout(),1]]){
+    let attempts=0;
+    sandbox.sendDownloadRequest=async()=>{attempts++;throw error;};
+    await assert.rejects(sandbox.bridgeDownload({action,expectedBytes:3}));
+    assert.equal(attempts,count);
+  }
+});
 test('cancelling a managed transfer aborts the ZIP body before Chrome receives it',async()=>{
   const {sandbox}=setup();
   let reading,dispatches=0;

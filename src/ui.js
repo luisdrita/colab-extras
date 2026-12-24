@@ -1,7 +1,7 @@
 // File tools operate only when requested from the sidebar.
 if (document.querySelector('meta[name="colab-folder-zip-version"]')) return;
 const marker=document.createElement('meta');
-marker.name='colab-folder-zip-version';marker.content='0.16.3';document.head.append(marker);
+marker.name='colab-folder-zip-version';marker.content='0.18.5';document.head.append(marker);
 const jobs=new Map();
 let selected=null;
 function context(){
@@ -30,7 +30,8 @@ function setStatus(job,label,detail=label,error=false,progress=null){
       row.finished=job.finished;
       setRowStatus(row,label,detail,error,progress);
     }
-  }else setRowStatus(job,label,detail,error,progress);
+  }else if(job.kind==='outputs')syncProgressFallback(job);
+  else setRowStatus(job,label,detail,error,progress);
 }
 function setRowStatus(job,label,detail,error,progress){
   // Keep feedback with its folder, including after Colab refreshes the file tree.
@@ -308,6 +309,7 @@ const observer=new MutationObserver(records=>{
   addMenuItems(false);
   const filesChanged=selectionMutations(records);
   syncContentShortcut();
+  if(typeof syncRunAllControl==="function")syncRunAllControl();
   // Colab replaces rows during refresh. Restore an active ring even while
   // waiting for a backend request that is not producing progress callbacks.
   for(const job of jobs.values()){
@@ -318,7 +320,7 @@ const observer=new MutationObserver(records=>{
         const {label,detail,error,progress}=job.status;setStatus(job,label,detail,error,progress);
       }
     }
-    else if(!job.finished&&job.status&&!job.badge?.isConnected){
+    else if(job.kind!=='outputs'&&!job.finished&&job.status&&!job.badge?.isConnected){
       const {label,detail,error,progress}=job.status;setStatus(job,label,detail,error,progress);
     }
     syncProgressFallback(job);

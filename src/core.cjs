@@ -82,9 +82,10 @@ async function request(ctx, path, method = 'GET', body, signal, timeoutMs = 3000
 async function put(ctx, path, content, signal) {
   return request(ctx, '/api/contents/' + encodePath(path), 'PUT', {type:'file', format:'text', content}, signal);
 }
-async function openTerminal(ctx) {
+async function openTerminal(ctx, allowLocal = false) {
   // Never attach to Colab's shared /colab/tty shell.
-  if (typeof ctx.kernel.runtimeProxy?.createSocket !== 'function') {
+  const local = allowLocal && ctx.runtime.kind === 'local' && ctx.kernel.localTunnel;
+  if (!local && typeof ctx.kernel.runtimeProxy?.createSocket !== 'function') {
     throw new Error('This runtime does not expose an isolated terminal. Use a hosted Colab runtime.');
   }
   let data;
@@ -99,13 +100,30 @@ async function openTerminal(ctx) {
   const cleanup = async () => {
     if (closed) return;
     closed = true;
+    if (local && socket) {
+      // Classic Jupyter rejects cross-origin DELETE on /api/terminals/:id.
+      try { socket.sendString(JSON.stringify(['stdin', 'exit\n'])); } catch {}
+      socket.stop();
+      return;
+    }
     socket?.stop();
     // This name came from our POST, never from a list of other terminals.
     try { await request(ctx, '/api/terminals/' + name, 'DELETE'); }
     catch { /* A disconnected/deleted VM cannot be cleaned up from this tab. */ }
   };
   try {
-    socket = ctx.kernel.runtimeProxy.createSocket('/terminals/websocket/' + name);
+    const path = '/terminals/websocket/' + name;
+    if (local) {
+      const ws = new WebSocket(local.buildWebSocketUrl(path));
+      socket = {
+        connect: () => new Promise((resolve, reject) => {
+          ws.onopen = resolve;
+          ws.onerror = () => reject(new Error('Could not open an isolated local Jupyter terminal.'));
+        }),
+        sendString: data => ws.send(data),
+        stop: () => ws.close()
+      };
+    } else socket = ctx.kernel.runtimeProxy.createSocket(path);
     await Promise.race([
       socket.connect(),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Independent terminal connection timed out.')), 15000); })

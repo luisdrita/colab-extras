@@ -1,12 +1,17 @@
 window.addEventListener('message',async event=>{
   if(event.source!==window||event.origin!==location.origin||event.data?.channel!=='colab-extras-main')return;
   const {id,args}=event.data;
-  if(typeof id!=='string'||!['permission','download','downloadState','cancelJobDownload'].includes(args?.action))return;
+  if(typeof id!=='string'||!['permission','download','recoverDownload','downloadState','cancelJobDownload'].includes(args?.action))return;
+  const port=event.ports?.[0];
+  const respond=data=>{
+    if(port){port.postMessage(data);port.close();}
+    else window.postMessage({channel:'colab-extras-isolated',id,...data},location.origin);
+  };
   try{
     const result=await chrome.runtime.sendMessage(args);
-    window.postMessage({channel:'colab-extras-isolated',id,...result},location.origin);
+    respond(result);
   }catch(error){
-    window.postMessage({channel:'colab-extras-isolated',id,error:error.message},location.origin);
+    respond({error:error.message});
   }
 });
 

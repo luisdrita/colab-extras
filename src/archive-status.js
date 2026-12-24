@@ -28,8 +28,12 @@ async function readWorkerStatus(job, url) {
   await sleep(750);
   if (job.cancelled) void sendJobCancellation(job);
   job.pollController.signal.throwIfAborted();
-  const response = await request(job.ctx, url + '?t=' + Date.now(), 'GET', undefined, job.pollController.signal);
-  const result = await response.json();
+  // Classic local Jupyter servers expose CORS on Contents but not /files.
+  const local = job.kind === 'outputs' && job.ctx.runtime.kind === 'local';
+  const path = local ? url.replace('/files/', '/api/contents/') + '?content=1&format=text&' : url + '?';
+  const response = await request(job.ctx, path + 't=' + Date.now(), 'GET', undefined, job.pollController.signal);
+  const data = await response.json();
+  const result = local ? JSON.parse(data.content) : data;
   assertRuntime(job.ctx);
   return result;
 }

@@ -1,0 +1,14 @@
+Colab Extras 0.18.5 can download your results and release a hosted Google Colab runtime after your cells finish. Refresh open Colab tabs after updating.
+
+### ZIP, download & disconnect
+
+1. Enable optional download tracking in the Colab Extras popup so Chrome can confirm the saved ZIP.
+2. Check **ZIP, download & disconnect** next to **Run all** before or during a run. It works with a single cell, a queue or the whole notebook.
+3. When the last queued cell succeeds, a 10-second countdown replaces the checkbox. Start another cell to reset the countdown or click the X to cancel.
+4. At zero, Colab Extras archives visible files created or changed under `/content` during the run, including files written before you checked the box. It checks the archive and confirms the download with Chrome before releasing the runtime.
+
+Failed or interrupted runs, empty output sets, archives above 100 MiB and unconfirmed downloads leave the runtime connected. Local Jupyter servers continue running after disconnection.
+
+**Before you enable it**, save any other work and wait for background writers to finish. Releasing a hosted runtime permanently removes its local files and variables. A file written after the final check can be missing from the download. Hidden paths, symbolic links, mounted drives, `drive`, `sample_data` and inline cell displays are excluded.
+
+The Chrome permissions are unchanged from 0.16.3.

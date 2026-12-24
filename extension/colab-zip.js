@@ -84,9 +84,10 @@ async function request(ctx, path, method = 'GET', body, signal, timeoutMs = 3000
 async function put(ctx, path, content, signal) {
   return request(ctx, '/api/contents/' + encodePath(path), 'PUT', {type:'file', format:'text', content}, signal);
 }
-async function openTerminal(ctx) {
+async function openTerminal(ctx, allowLocal = false) {
   // Never attach to Colab's shared /colab/tty shell.
-  if (typeof ctx.kernel.runtimeProxy?.createSocket !== 'function') {
+  const local = allowLocal && ctx.runtime.kind === 'local' && ctx.kernel.localTunnel;
+  if (!local && typeof ctx.kernel.runtimeProxy?.createSocket !== 'function') {
     throw new Error('This runtime does not expose an isolated terminal. Use a hosted Colab runtime.');
   }
   let data;
@@ -101,13 +102,30 @@ async function openTerminal(ctx) {
   const cleanup = async () => {
     if (closed) return;
     closed = true;
+    if (local && socket) {
+      // Classic Jupyter rejects cross-origin DELETE on /api/terminals/:id.
+      try { socket.sendString(JSON.stringify(['stdin', 'exit\n'])); } catch {}
+      socket.stop();
+      return;
+    }
     socket?.stop();
     // This name came from our POST, never from a list of other terminals.
     try { await request(ctx, '/api/terminals/' + name, 'DELETE'); }
     catch { /* A disconnected/deleted VM cannot be cleaned up from this tab. */ }
   };
   try {
-    socket = ctx.kernel.runtimeProxy.createSocket('/terminals/websocket/' + name);
+    const path = '/terminals/websocket/' + name;
+    if (local) {
+      const ws = new WebSocket(local.buildWebSocketUrl(path));
+      socket = {
+        connect: () => new Promise((resolve, reject) => {
+          ws.onopen = resolve;
+          ws.onerror = () => reject(new Error('Could not open an isolated local Jupyter terminal.'));
+        }),
+        sendString: data => ws.send(data),
+        stop: () => ws.close()
+      };
+    } else socket = ctx.kernel.runtimeProxy.createSocket(path);
     await Promise.race([
       socket.connect(),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Independent terminal connection timed out.')), 15000); })
@@ -173,7 +191,7 @@ function validateDeletionStatus(result, plan) {
   return result;
 }
 
-const archiveSource = "import errno, json, os, pathlib, signal, stat, sys, time, zipfile\n\nselection = sys.argv[1] == '--selection'\njob = pathlib.Path(sys.argv[2]).absolute()\nstatus = job / 'status.json'\npartial = job / 'archive.partial'\nstarted = time.monotonic()\n\ndef report(**data):\n    data['elapsed'] = round(time.monotonic() - started, 1)\n    tmp = job / 'status.tmp'\n    tmp.write_text(json.dumps(data), encoding='utf-8')\n    os.replace(tmp, status)\n\ndef cancel(*args):\n    raise InterruptedError('Compression cancelled')\n\ndef check_cancelled():\n    if (job / 'cancel').exists():\n        cancel()\n\ndef walk_error(error):\n    raise error\n\ndef selected_sources():\n    root = job.parent\n    items = json.loads((job / 'args.json').read_text(encoding='utf-8'))\n    if not isinstance(items, list) or len(items) < 2:\n        raise ValueError('Select two or more files or folders.')\n    paths = {}\n    for item in items:\n        check_cancelled()\n        value = item['path']\n        path = pathlib.Path(value)\n        parts = path.relative_to(root).parts\n        if (not parts or path.as_posix() != value or '..' in parts or\n                any(part.startswith('.colab-folder-zip-') for part in parts)):\n            raise ValueError('Invalid ZIP selection: ' + value)\n        if parts == ('drive',) or parts == ('drive', 'MyDrive') or (\n                parts[:2] == ('drive', 'Shareddrives') and len(parts) <= 3):\n            raise ValueError('Select items inside the drive.')\n        for parent in path.parents:\n            if parent == root:\n                break\n            if parent.is_symlink():\n                raise ValueError('Cannot archive through a symbolic-link folder: ' + str(parent))\n        is_directory = item['isDirectory']\n        if not isinstance(is_directory, bool) or (path in paths and paths[path] != is_directory):\n            raise ValueError('Invalid file type in ZIP selection: ' + value)\n        paths[path] = is_directory\n    return {path: paths[path] for path in sorted(paths) if paths.keys().isdisjoint(path.parents)}\n\ndef archive_entries(source, is_directory):\n    before = source.lstat()\n    if not stat.S_ISLNK(before.st_mode) and stat.S_ISDIR(before.st_mode) != is_directory:\n        raise ValueError('The selected item changed type: ' + str(source))\n    if not stat.S_ISDIR(before.st_mode):\n        yield source, before\n        return\n    for current, dirs, files in os.walk(source, followlinks=False, onerror=walk_error):\n        check_cancelled()\n        current = pathlib.Path(current)\n        current_stat = current.lstat()\n        if not stat.S_ISDIR(current_stat.st_mode):\n            raise RuntimeError('Folder changed during scanning: ' + str(current))\n        yield current, current_stat\n        dirs[:] = sorted(d for d in dirs if not d.startswith('.colab-folder-zip-'))\n        for name in dirs.copy():\n            path = current / name\n            if path.is_symlink():\n                yield path, path.lstat()\n                dirs.remove(name)\n        for name in sorted(files):\n            check_cancelled()\n            path = current / name\n            yield path, path.lstat()\n\ndef publish_archive(staged, stem):\n    \"\"\"Publish the ZIP without ever replacing an existing path.\"\"\"\n    index = 0\n    while True:\n        check_cancelled()\n        suffix = '' if index == 0 else ' (' + str(index) + ')'\n        destination = stem.with_name(stem.name + suffix + '.zip')\n        try:\n            # Same filesystem: publish the completed archive atomically.\n            os.link(staged, destination)\n            return destination\n        except FileExistsError:\n            index += 1\n            continue\n        except OSError as error:\n            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):\n                raise\n        # Mounted Drive and other filesystems may not support hard links.\n        # Exclusive creation still prevents overwriting files or symlinks.\n        try:\n            output = destination.open('xb')\n        except FileExistsError:\n            index += 1\n            continue\n        try:\n            copied = 0\n            last_report = 0\n            size = staged.stat().st_size\n            with output, staged.open('rb') as inp:\n                while True:\n                    check_cancelled()\n                    chunk = inp.read(1024 * 1024)\n                    if not chunk:\n                        break\n                    output.write(chunk)\n                    copied += len(chunk)\n                    if time.monotonic() - last_report > 0.5:\n                        report(state='saving', done=copied, total=size)\n                        last_report = time.monotonic()\n            return destination\n        except BaseException:\n            destination.unlink(missing_ok=True)\n            raise\n\nsignal.signal(signal.SIGTERM, cancel)\nsignal.signal(signal.SIGINT, cancel)\nif hasattr(signal, 'SIGHUP'):\n    signal.signal(signal.SIGHUP, cancel)\ntry:\n    os.nice(10)\nexcept (AttributeError, OSError):\n    pass\ntry:\n    job.mkdir(mode=0o700, parents=True, exist_ok=True)\n    (job / 'pid').write_text(str(os.getpid()))\n    report(state='scanning')\n    if selection:\n        sources = selected_sources()\n        base = pathlib.Path(os.path.commonpath([p.parent for p in sources]))\n        stem = job.parent / 'selected-files'\n    else:\n        source = pathlib.Path(sys.argv[1]).absolute()\n        if not source.is_dir() or source.is_symlink() or source == pathlib.Path('/'):\n            raise ValueError('Select a regular folder below the filesystem root')\n        if source.name.startswith('.colab-folder-zip-'):\n            raise ValueError('Select your original folder, not a ZIP staging folder')\n        sources, base, stem = {source: True}, source.parent, source\n    entries = []\n    total = 0\n    for source, is_directory in sources.items():\n        for p, st in archive_entries(source, is_directory):\n            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):\n                raise ValueError('Cannot archive special file: ' + str(p))\n            entries.append((p, st))\n            if stat.S_ISREG(st.st_mode): total += st.st_size\n    done = 0\n    last = 0\n    count = 0\n    with zipfile.ZipFile(partial, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True, strict_timestamps=False) as z:\n        for p, before in entries:\n            check_cancelled()\n            rel = p.relative_to(base).as_posix()\n            if stat.S_ISLNK(before.st_mode):\n                info = zipfile.ZipInfo(rel)\n                info.create_system = 3\n                info.external_attr = (stat.S_IFLNK | 0o777) << 16\n                z.writestr(info, os.readlink(p).encode('utf-8'))\n                count += 1\n            elif stat.S_ISDIR(before.st_mode):\n                info = zipfile.ZipInfo.from_file(p, rel, strict_timestamps=False)\n                if not info.is_dir():\n                    raise RuntimeError('Folder changed before compression: ' + str(p))\n                z.writestr(info, b'')\n            else:\n                # Refuse a symlink swapped in after enumeration.\n                fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0))\n                with os.fdopen(fd, 'rb') as inp:\n                    now = os.fstat(inp.fileno())\n                    if (not stat.S_ISREG(now.st_mode) or not os.path.samestat(before, now) or\n                            (before.st_size, before.st_mtime_ns) != (now.st_size, now.st_mtime_ns)):\n                        raise RuntimeError('File changed before compression: ' + str(p))\n                    info = zipfile.ZipInfo.from_file(p, rel, strict_timestamps=False)\n                    info.compress_type = zipfile.ZIP_DEFLATED\n                    info._compresslevel = 1\n                    with z.open(info, 'w', force_zip64=True) as out:\n                        while True:\n                            check_cancelled()\n                            chunk = inp.read(1024 * 1024)\n                            if not chunk: break\n                            out.write(chunk); done += len(chunk)\n                            if time.monotonic() - last > 0.5:\n                                report(state='compressing', done=done, total=total, files=count)\n                                last = time.monotonic()\n                    after = os.fstat(inp.fileno())\n                    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):\n                        raise RuntimeError('File changed during compression: ' + str(p))\n                count += 1\n    saved = publish_archive(partial, stem)\n    partial.unlink(missing_ok=True)\n    report(state='ready', archive=str(saved), size=saved.stat().st_size, done=done, total=total, files=count)\nexcept BaseException as exc:\n    try: partial.unlink(missing_ok=True)\n    except OSError: pass\n    report(state='cancelled' if isinstance(exc, InterruptedError) else 'error', error=str(exc))\nfinally:\n    try: (job / 'pid').unlink(missing_ok=True)\n    except OSError: pass\n";
+const archiveSource = "import errno, hashlib, json, os, pathlib, re, signal, stat, sys, time, zipfile\n\nselection = sys.argv[1] == '--selection'\noutputs = sys.argv[1] == '--outputs'\njob = pathlib.Path(sys.argv[2]).absolute()\nstatus = job / 'status.json'\npartial = job / 'archive.partial'\nstarted = time.monotonic()\n\ndef report(**data):\n    data['elapsed'] = round(time.monotonic() - started, 1)\n    tmp = job / 'status.tmp'\n    tmp.write_text(json.dumps(data), encoding='utf-8')\n    os.replace(tmp, status)\n\ndef cancel(*args):\n    raise InterruptedError('Compression cancelled')\n\ndef check_cancelled():\n    if (job / 'cancel').exists():\n        cancel()\n\ndef walk_error(error):\n    raise error\n\ndef mount_points():\n    # Linux also supports bind mounts of individual files and same-device\n    # directories. Match actual mount paths, including escaped whitespace.\n    if not sys.platform.startswith('linux'):\n        return set()\n    with open('/proc/self/mountinfo', 'rb') as stream:\n        return {pathlib.Path(os.fsdecode(re.sub(rb'\\\\([0-7]{3})',\n                lambda m: bytes([int(m[1], 8)]), line.split()[4]))) for line in stream}\n\ndef inventory():\n    \"\"\"Regular output files only. Do not follow links or enter mounted drives.\"\"\"\n    root = job.parent\n    device = root.stat().st_dev\n    mounts = mount_points()\n    result = {}\n    last_progress = time.monotonic()\n    def scan(folder):\n        nonlocal last_progress\n        check_cancelled()\n        with os.scandir(folder) as listing:\n            for entry in listing:\n                if time.monotonic() - last_progress >= 2:\n                    check_cancelled()\n                    report(state='scanning', files=len(result))\n                    last_progress = time.monotonic()\n                if entry.name.startswith('.') or (folder == root and entry.name in ('drive', 'sample_data')):\n                    continue\n                path = folder / entry.name\n                if path in mounts:\n                    continue\n                info = entry.stat(follow_symlinks=False)\n                if stat.S_ISDIR(info.st_mode):\n                    if info.st_dev == device and not os.path.ismount(path):\n                        scan(path)\n                # Hosted Colab can report different device numbers for\n                # ordinary files and directories on the same overlay.\n                elif stat.S_ISREG(info.st_mode):\n                    result[path.relative_to(root).as_posix()] = [\n                        info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]\n    scan(root)\n    return result\n\ndef fingerprint(files):\n    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()\n\ndef output_sources():\n    elapsed_ms = int(sys.argv[3])\n    # archive.py was uploaded immediately before measuring elapsed time.\n    # Use the runtime clock and allow for filesystem timestamp granularity.\n    # ctime also captures files copied with their original mtime preserved.\n    anchor = (job / 'archive.py').stat().st_mtime_ns\n    since = anchor - (elapsed_ms + 100) * 1_000_000\n    if elapsed_ms < 0 or since <= 0:\n        raise ValueError('Invalid output time range.')\n    current = inventory()\n    sources = {job.parent / name: False for name in sorted(current) if current[name][3] >= since}\n    if not sources:\n        raise ValueError('No new or modified output files in /content.')\n    return current, sources\n\ndef check_outputs(expected):\n    if fingerprint(inventory()) != expected:\n        raise RuntimeError('Files changed after the run. Review your outputs before disconnecting.')\n\ndef selected_sources():\n    root = job.parent\n    items = json.loads((job / 'args.json').read_text(encoding='utf-8'))\n    if not isinstance(items, list) or len(items) < 2:\n        raise ValueError('Select two or more files or folders.')\n    paths = {}\n    for item in items:\n        check_cancelled()\n        value = item['path']\n        path = pathlib.Path(value)\n        parts = path.relative_to(root).parts\n        if (not parts or path.as_posix() != value or '..' in parts or\n                any(part.startswith('.colab-folder-zip-') for part in parts)):\n            raise ValueError('Invalid ZIP selection: ' + value)\n        if parts == ('drive',) or parts == ('drive', 'MyDrive') or (\n                parts[:2] == ('drive', 'Shareddrives') and len(parts) <= 3):\n            raise ValueError('Select items inside the drive.')\n        for parent in path.parents:\n            if parent == root:\n                break\n            if parent.is_symlink():\n                raise ValueError('Cannot archive through a symbolic-link folder: ' + str(parent))\n        is_directory = item['isDirectory']\n        if not isinstance(is_directory, bool) or (path in paths and paths[path] != is_directory):\n            raise ValueError('Invalid file type in ZIP selection: ' + value)\n        paths[path] = is_directory\n    return {path: paths[path] for path in sorted(paths) if paths.keys().isdisjoint(path.parents)}\n\ndef archive_entries(source, is_directory):\n    before = source.lstat()\n    if not stat.S_ISLNK(before.st_mode) and stat.S_ISDIR(before.st_mode) != is_directory:\n        raise ValueError('The selected item changed type: ' + str(source))\n    if not stat.S_ISDIR(before.st_mode):\n        yield source, before\n        return\n    for current, dirs, files in os.walk(source, followlinks=False, onerror=walk_error):\n        check_cancelled()\n        current = pathlib.Path(current)\n        current_stat = current.lstat()\n        if not stat.S_ISDIR(current_stat.st_mode):\n            raise RuntimeError('Folder changed during scanning: ' + str(current))\n        yield current, current_stat\n        dirs[:] = sorted(d for d in dirs if not d.startswith('.colab-folder-zip-'))\n        for name in dirs.copy():\n            path = current / name\n            if path.is_symlink():\n                yield path, path.lstat()\n                dirs.remove(name)\n        for name in sorted(files):\n            check_cancelled()\n            path = current / name\n            yield path, path.lstat()\n\ndef publish_archive(staged, stem):\n    \"\"\"Publish the ZIP without ever replacing an existing path.\"\"\"\n    index = 0\n    while True:\n        check_cancelled()\n        suffix = '' if index == 0 else ' (' + str(index) + ')'\n        destination = stem.with_name(stem.name + suffix + '.zip')\n        try:\n            # Same filesystem: publish the completed archive atomically.\n            os.link(staged, destination)\n            return destination\n        except FileExistsError:\n            index += 1\n            continue\n        except OSError as error:\n            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):\n                raise\n        # Mounted Drive and other filesystems may not support hard links.\n        # Exclusive creation still prevents overwriting files or symlinks.\n        try:\n            output = destination.open('xb')\n        except FileExistsError:\n            index += 1\n            continue\n        try:\n            copied = 0\n            last_report = 0\n            size = staged.stat().st_size\n            with output, staged.open('rb') as inp:\n                while True:\n                    check_cancelled()\n                    chunk = inp.read(1024 * 1024)\n                    if not chunk:\n                        break\n                    output.write(chunk)\n                    copied += len(chunk)\n                    if time.monotonic() - last_report > 0.5:\n                        report(state='saving', done=copied, total=size)\n                        last_report = time.monotonic()\n            return destination\n        except BaseException:\n            destination.unlink(missing_ok=True)\n            raise\n\nsignal.signal(signal.SIGTERM, cancel)\nsignal.signal(signal.SIGINT, cancel)\nif hasattr(signal, 'SIGHUP'):\n    signal.signal(signal.SIGHUP, cancel)\ntry:\n    # Local Jupyter servers use a relative staging path. Leave those terminal\n    # processes at the server's priority so the short control scans can finish.\n    if pathlib.Path(sys.argv[2]).is_absolute():\n        os.nice(10)\nexcept (AttributeError, OSError):\n    pass\ntry:\n    job.mkdir(mode=0o700, parents=True, exist_ok=True)\n    (job / 'pid').write_text(str(os.getpid()))\n    report(state='scanning')\n    if sys.version_info < (3, 8):\n        raise RuntimeError('The Jupyter terminal needs Python 3.8 or newer for ZIP files.')\n    if sys.argv[1] == '--verify':\n        check_outputs(sys.argv[3])\n        report(state='verified', fingerprint=sys.argv[3])\n        sys.exit(0)\n    if outputs:\n        current, sources = output_sources()\n        base, stem = job.parent, job.parent / 'outputs'\n    elif selection:\n        sources = selected_sources()\n        base = pathlib.Path(os.path.commonpath([p.parent for p in sources]))\n        stem = job.parent / 'selected-files'\n    else:\n        source = pathlib.Path(sys.argv[1]).absolute()\n        if not source.is_dir() or source.is_symlink() or source == pathlib.Path('/'):\n            raise ValueError('Select a regular folder below the filesystem root')\n        if source.name.startswith('.colab-folder-zip-'):\n            raise ValueError('Select your original folder, not a ZIP staging folder')\n        sources, base, stem = {source: True}, source.parent, source\n    entries = []\n    total = 0\n    for source, is_directory in sources.items():\n        for p, st in archive_entries(source, is_directory):\n            if outputs and (p != source or not stat.S_ISREG(st.st_mode)):\n                raise ValueError('Output changed during scanning: ' + str(p))\n            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):\n                raise ValueError('Cannot archive special file: ' + str(p))\n            entries.append((p, st))\n            if stat.S_ISREG(st.st_mode): total += st.st_size\n    done = 0\n    last = 0\n    count = 0\n    with zipfile.ZipFile(partial, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True, strict_timestamps=False) as z:\n        for p, before in entries:\n            check_cancelled()\n            rel = p.relative_to(base).as_posix()\n            if stat.S_ISLNK(before.st_mode):\n                info = zipfile.ZipInfo(rel)\n                info.create_system = 3\n                info.external_attr = (stat.S_IFLNK | 0o777) << 16\n                z.writestr(info, os.readlink(p).encode('utf-8'))\n                count += 1\n            elif stat.S_ISDIR(before.st_mode):\n                info = zipfile.ZipInfo.from_file(p, rel, strict_timestamps=False)\n                if not info.is_dir():\n                    raise RuntimeError('Folder changed before compression: ' + str(p))\n                z.writestr(info, b'')\n            else:\n                # Refuse a symlink swapped in after enumeration.\n                fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0))\n                with os.fdopen(fd, 'rb') as inp:\n                    now = os.fstat(inp.fileno())\n                    if (not stat.S_ISREG(now.st_mode) or not os.path.samestat(before, now) or\n                            (before.st_size, before.st_mtime_ns) != (now.st_size, now.st_mtime_ns)):\n                        raise RuntimeError('File changed before compression: ' + str(p))\n                    info = zipfile.ZipInfo.from_file(p, rel, strict_timestamps=False)\n                    info.compress_type = zipfile.ZIP_DEFLATED\n                    info._compresslevel = 1\n                    with z.open(info, 'w', force_zip64=True) as out:\n                        while True:\n                            check_cancelled()\n                            chunk = inp.read(1024 * 1024)\n                            if not chunk: break\n                            out.write(chunk); done += len(chunk)\n                            if time.monotonic() - last > 0.5:\n                                report(state='compressing', done=done, total=total, files=count)\n                                last = time.monotonic()\n                    after = os.fstat(inp.fileno())\n                    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):\n                        raise RuntimeError('File changed during compression: ' + str(p))\n                count += 1\n    extra = {}\n    if outputs:\n        check_outputs(fingerprint(current))\n        with partial.open('rb') as data:\n            digest = hashlib.sha256()\n            last_progress = time.monotonic()\n            while True:\n                check_cancelled()\n                block = data.read(1024 * 1024)\n                if not block: break\n                digest.update(block)\n                if time.monotonic() - last_progress >= 2:\n                    report(state='scanning', files=count)\n                    last_progress = time.monotonic()\n            extra['sha256'] = digest.hexdigest()\n    saved = publish_archive(partial, stem)\n    partial.unlink(missing_ok=True)\n    if outputs:\n        info = saved.lstat()\n        current[saved.name] = [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]\n        extra['fingerprint'] = fingerprint(current)\n    report(state='ready', archive='/content/' + saved.name if outputs else str(saved),\n           size=saved.stat().st_size, done=done, total=total, files=count, **extra)\nexcept SystemExit:\n    raise\nexcept BaseException as exc:\n    # The terminal can use an older interpreter than the notebook kernel.\n    # Cleanup must not hide an error or leave a stale \"scanning\" status.\n    try: partial.unlink()\n    except OSError: pass\n    report(state='cancelled' if isinstance(exc, InterruptedError) else 'error', error=str(exc))\nfinally:\n    try: (job / 'pid').unlink()\n    except OSError: pass\n";
 const extractSource = "\"\"\"Extract into one archive-named directory beside the source.\"\"\"\nimport contextlib, hashlib, json, os, pathlib, signal, stat, sys, tarfile, time, zipfile\n\nsource = pathlib.Path(sys.argv[1]).absolute()\njob = pathlib.Path(sys.argv[2]).absolute()\nstarted = time.monotonic()\nfiles = folders = done = 0\nMAX_ENTRIES = 100000\nDIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\nfrom itertools import count\nfrom file_operations import Store, Transaction\nfile_store = Store()\ntransaction = Transaction(file_store, 'Extract: ' + source.name)\noverwrite = '--overwrite' in sys.argv\noverwrite_expected = {}\narchive_suffix = next((ext for ext in ('.tar.gz', '.tgz', '.tar', '.zip')\n                       if source.name.lower().endswith(ext)), '')\nfolder_name = source.name[:-len(archive_suffix)] if archive_suffix else source.name\nif folder_name in ('', '.', '..'):\n    folder_name = 'archive'\noutput_folder = source.parent / folder_name\noutput_identity = None\n\ndef reserve_folder(root_fd):\n    \"\"\"Reserve the entire output tree before writing any member.\"\"\"\n    global output_folder, output_identity\n    for index in count():\n        check_cancelled()\n        name = folder_name if index == 0 else f'{folder_name} ({index})'\n        path = source.parent / name\n        try:\n            file_store.path(path)\n        except ValueError:\n            if index == 0:  # A stem such as \"drive\" can designate a protected root.\n                continue\n            raise\n        try:\n            os.mkdir(name, mode=0o755, dir_fd=root_fd)\n            created = True\n        except FileExistsError:\n            if not overwrite or index != 0:\n                continue\n            created = False\n        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)\n        if not stat.S_ISDIR(info.st_mode):\n            if created:\n                raise RuntimeError('The extraction folder changed.')\n            continue\n        output_folder = path\n        output_identity = (info.st_dev, info.st_ino)\n        if created:\n            transaction.created(path, directory=True)\n        return\n\ndef report(**data):\n    data.update(path=str(source), destination=str(output_folder), files=files,\n                folders=folders, done=done, elapsed=round(time.monotonic() - started, 1))\n    tmp = job / 'status.tmp'\n    tmp.write_text(json.dumps(data), encoding='utf-8')\n    os.replace(tmp, job / 'status.json')\n\ndef cancel(*args):\n    raise InterruptedError('Extraction cancelled')\n\ndef check_cancelled():\n    if (job / 'cancel').exists():\n        cancel()\n\ndef member_path(name):\n    # Reject Windows separators/drives too, so archives remain unambiguous.\n    if not name or name.startswith('/') or '\\\\' in name or ':' in name or any(ord(c) < 32 or ord(c) == 127 for c in name):\n        raise ValueError('Unsafe archive path: ' + repr(name))\n    parts = tuple(p for p in name.split('/') if p not in ('', '.'))\n    if '..' in parts or any(p.startswith('.colab-folder-zip-') for p in parts):\n        raise ValueError('Unsafe archive path: ' + repr(name))\n    return parts\n\n@contextlib.contextmanager\ndef directory(root_fd, parts, create=False):\n    \"\"\"Resolve every component relative to an open directory, without symlinks.\"\"\"\n    global folders\n    fd = os.dup(root_fd)\n    traversed = []\n    try:\n        for part in parts:\n            traversed.append(part)\n            check_cancelled()\n            is_output = len(traversed) == 1 and output_identity is not None and part == output_folder.name\n            if create and not is_output:\n                try:\n                    os.mkdir(part, mode=0o755, dir_fd=fd)\n                    folders += 1\n                    transaction.created(source.parent.joinpath(*traversed), directory=True)\n                except FileExistsError:\n                    pass\n            child = os.open(part, DIR_FLAGS, dir_fd=fd)\n            if is_output:\n                info = os.fstat(child)\n                if (info.st_dev, info.st_ino) != output_identity:\n                    os.close(child)\n                    raise RuntimeError('The extraction folder changed; it was preserved.')\n            os.close(fd)\n            fd = child\n        yield fd\n    finally:\n        os.close(fd)\n\ndef check_destination(root_fd, parts, is_dir):\n    try:\n        with directory(root_fd, parts[:-1]) as parent:\n            try:\n                existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)\n            except FileNotFoundError:\n                return\n            if not is_dir and stat.S_ISREG(existing.st_mode):\n                overwrite_expected[parts] = transaction.store.fingerprint(source.parent.joinpath(*parts))\n                return\n            if not (is_dir and stat.S_ISDIR(existing.st_mode)):\n                raise FileExistsError('Already exists; nothing was overwritten: ' + '/'.join(parts))\n    except FileNotFoundError:\n        pass\n\ndef archive_version(info):\n    return ':'.join(str(n) for n in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))\n\ndef extract(root_fd, archive_file):\n    global files, done\n    is_zip = archive_suffix == '.zip'\n    if not archive_suffix:\n        raise ValueError('Supported archives: .zip, .tar, .tar.gz, .tgz')\n    opener = zipfile.ZipFile(archive_file) if is_zip else tarfile.open(fileobj=archive_file, mode='r:*')\n    with opener as archive:\n        entries, types, total = [], {}, 0\n        members = archive.infolist() if is_zip else archive\n        for index, item in enumerate(members):\n            check_cancelled()\n            if index >= MAX_ENTRIES:\n                raise ValueError('Archive exceeds the 100,000-entry limit')\n            parts = member_path(item.filename if is_zip else item.name)\n            is_dir = item.is_dir() if is_zip else item.isdir()\n            if is_zip:\n                mode = (item.external_attr >> 16) & 0xffff\n                kind = stat.S_IFMT(mode) if item.create_system == 3 else 0\n                if kind not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG):\n                    raise ValueError('Archive links and special files are not supported')\n                if item.flag_bits & 1:\n                    raise ValueError('Password-protected ZIP files are not supported')\n                size = item.file_size\n            else:\n                if not (is_dir or item.isfile()) or item.issparse():\n                    raise ValueError('Archive links, sparse files, and special files are not supported')\n                size = item.size\n            if not parts:\n                if is_dir:\n                    continue\n                raise ValueError('Empty archive filename')\n            if parts in types and not (types[parts] and is_dir):\n                raise ValueError('Duplicate archive path: ' + '/'.join(parts))\n            types[parts] = is_dir\n            entries.append((item, parts, is_dir, size))\n            if not is_dir:\n                total += size\n            if index % 500 == 0:\n                report(state='checking', total=total)\n        # Validate every archive path before creating the output folder.\n        for _, parts, is_dir, _ in entries:\n            check_cancelled()\n            if any(types.get(parts[:i]) is False for i in range(1, len(parts))):\n                raise ValueError('Archive uses a file as a directory: ' + '/'.join(parts))\n        wrapped = bool(entries) and all(parts[0] == folder_name and (is_dir or len(parts) > 1)\n                                        for _, parts, is_dir, _ in entries)\n        space = os.fstatvfs(root_fd)\n        if total > space.f_bavail * space.f_frsize:\n            raise OSError('Not enough free disk space to extract this archive')\n        reserve_folder(root_fd)\n        entries = [(item, (output_folder.name,) + (parts[1:] if wrapped else parts), is_dir, size)\n                   for item, parts, is_dir, size in entries]\n        if overwrite:\n            for _, parts, is_dir, _ in entries:\n                check_cancelled()\n                check_destination(root_fd, parts, is_dir)\n        report(state='extracting', total=total)\n        last = time.monotonic()\n        for item, parts, is_dir, size in entries:\n            check_cancelled()\n            with directory(root_fd, parts if is_dir else parts[:-1], create=True) as parent:\n                if is_dir:\n                    continue\n                destination = source.parent.joinpath(*parts)\n                replaced = None\n                if overwrite and os.path.lexists(destination):\n                    if parts not in overwrite_expected or transaction.store.fingerprint(destination) != overwrite_expected[parts]:\n                        raise RuntimeError('Destination changed after extraction preflight; it was preserved.')\n                    replaced = transaction.remove(destination, expected=overwrite_expected[parts])\n                # O_EXCL also rejects symlinks and files created after preflight.\n                fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,\n                             0o644, dir_fd=parent)\n                identity = os.fstat(fd)\n                digest = hashlib.sha256()\n                copied = 0\n                try:\n                    with os.fdopen(fd, 'wb') as output:\n                        inp = archive.open(item) if is_zip else archive.extractfile(item)\n                        with inp:\n                            copied = 0\n                            while True:\n                                check_cancelled()\n                                chunk = inp.read(min(1024 * 1024, size - copied + 1))\n                                if not chunk:\n                                    break\n                                if copied + len(chunk) > size:\n                                    raise ValueError('Archive entry exceeds its declared size')\n                                output.write(chunk)\n                                digest.update(chunk)\n                                copied += len(chunk)\n                                done += len(chunk)\n                                if time.monotonic() - last > 0.5:\n                                    report(state='extracting', total=total)\n                                    last = time.monotonic()\n                            if copied != size:\n                                raise ValueError('Archive entry is truncated')\n                except BaseException:\n                    now = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)\n                    if (now.st_dev, now.st_ino) == (identity.st_dev, identity.st_ino):\n                        if transaction.store.fingerprint(destination).get('hash') == digest.hexdigest():\n                            os.unlink(parts[-1], dir_fd=parent)\n                    raise\n                files += 1\n                after = transaction.store.fingerprint(destination)\n                if after['identity'][:2] != [identity.st_dev, identity.st_ino] or after.get('hash') != digest.hexdigest():\n                    raise RuntimeError('An extracted file changed during extraction; it was preserved.')\n                if replaced:\n                    replaced['after'] = after\n                else:\n                    transaction.created(destination, expected=after)\n        return total\n\nfor sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n    signal.signal(sig, cancel)\ntry:\n    os.nice(10)\nexcept (AttributeError, OSError):\n    pass\ntry:\n    job.mkdir(mode=0o700, parents=True, exist_ok=True)\n    (job / 'pid').write_text(str(os.getpid()))\n    report(state='checking', total=0)\n    check_cancelled()\n    with contextlib.ExitStack() as stack:\n        root = os.open('/', DIR_FLAGS)\n        stack.callback(os.close, root)\n        parent = stack.enter_context(directory(root, source.parent.parts[1:]))\n        fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)\n        archive_file = stack.enter_context(os.fdopen(fd, 'rb'))\n        before = os.fstat(fd)\n        if not stat.S_ISREG(before.st_mode):\n            raise ValueError('Select a regular archive file')\n        total = extract(parent, archive_file)\n        after = os.fstat(fd)\n        if archive_version(before) != archive_version(after):\n            raise RuntimeError('Archive changed during extraction; check the extracted files')\n    check_cancelled()\n    transaction.finish()\n    report(state='extracted', total=total)\nexcept BaseException as exc:\n    # Once committed, temporary originals have been discarded. A subsequent\n    # status-write failure must not remove the completed output.\n    completed = transaction.data['state'] == 'complete'\n    rollback = {'conflicts': []} if completed else file_store.rollback(transaction)\n    report(state='cancelled' if isinstance(exc, InterruptedError) else 'error',\n           error=str(exc), partial=completed or bool(rollback['conflicts']),\n           temporary_originals=[str(p) for p in transaction.buckets] if rollback['conflicts'] else [])\nfinally:\n    try:\n        (job / 'pid').unlink()\n    except OSError:\n        pass\n";
 const deleteSource = "\"\"\"Permanently delete selected files/folders without traversing symlink parents.\"\"\"\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport shutil\nimport stat\nimport sys\n\n\ndef validate_path(value, root=Path('/content')):\n    # root is injectable only for disposable local tests, never a CLI argument.\n    path = Path(value)\n    if not path.is_absolute() or any(ord(c) < 32 or ord(c) == 127 for c in str(value)) or any(p in ('.', '..') for p in str(value).split('/')):\n        raise ValueError('Choose an absolute file or folder inside /content.')\n    try:\n        parts = path.relative_to(root).parts\n    except ValueError:\n        raise ValueError('Only files and folders inside /content can be deleted.')\n    if not parts or any(p.startswith('.colab-folder-zip-') for p in parts):\n        raise ValueError('Runtime roots and job folders cannot be deleted.')\n    if parts[0] == 'drive' and (len(parts) == 1 or\n            (parts[1] == 'MyDrive' and len(parts) == 2) or\n            (parts[1] == 'Shareddrives' and len(parts) <= 3)):\n        raise ValueError('Drive roots cannot be deleted.')\n    return path, parts\n\n\ndef remove_folder(value, root=Path('/content'), report=lambda **data: None):\n    return remove_item(value, True, root, report)\n\n\ndef runtime_mounts():\n    # Colab uses Linux overlayfs: regular files can have a different st_dev\n    # from their parent without being mounts. Use the kernel mount table,\n    # which also identifies same-device bind mounts that ismount() misses.\n    if not sys.platform.startswith('linux'):\n        return None\n    mounts = set()\n    try:\n        with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as source:\n            for line in source:\n                header, separator, filesystem = line.partition(' - ')\n                fields = header.split()\n                if not separator or len(fields) < 6 or len(filesystem.split()) < 3:\n                    raise ValueError('Invalid mount table.')\n                point = re.sub(r'\\\\(040|011|012|134)',\n                               lambda match: chr(int(match[1], 8)), fields[4])\n                if not point.startswith('/'):\n                    raise ValueError('Invalid mount path.')\n                mounts.add(Path(point))\n        if not mounts:\n            raise ValueError('Empty mount table.')\n    except (OSError, ValueError) as error:\n        raise RuntimeError('Cannot inspect runtime mounts. Nothing was deleted.') from error\n    return mounts\n\n\ndef remove_item(value, is_directory, root=Path('/content'), report=lambda **data: None):\n    path, parts = validate_path(value, root)\n    if is_directory and not getattr(shutil.rmtree, 'avoids_symlink_attacks', False):\n        raise RuntimeError('This runtime cannot safely delete folders without following links.')\n    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n    previous = os.open('.', flags)\n    parent = None\n    deleting = False\n    try:\n        # Pin each parent directory without resolving symlink aliases. Changing\n        # cwd is confined to this dedicated process; no notebook cwd is changed.\n        parent = os.open(root, flags)\n        for component in parts[:-1]:\n            child = os.open(component, flags, dir_fd=parent)\n            os.close(parent)\n            parent = child\n        os.fchdir(parent)\n        name = parts[-1]\n        before = os.stat(name, follow_symlinks=False)\n        if not (stat.S_ISDIR(before.st_mode) if is_directory else stat.S_ISREG(before.st_mode)):\n            raise ValueError('The selected item changed type or is a symbolic link/special file. Refresh Files before retrying.')\n        report(state='checking')\n        mounts = runtime_mounts()\n        # cwd is the pinned, physical parent, including on local systems where\n        # /var aliases /private/var. Compare whole paths, never name prefixes.\n        physical_path = Path.cwd() / name\n        mount_error = ('A mounted directory cannot be deleted. Choose a folder inside it.'\n                       if is_directory else 'A mounted file cannot be deleted.')\n        if mounts is not None and any(mount == physical_path or\n                (is_directory and physical_path in mount.parents) for mount in mounts):\n            raise ValueError(mount_error)\n        # Refuse mounted trees before deleting any contents. fwalk pins\n        # directories and never traverses symlinks; retain its device check\n        # for directory mounts appearing after the mount-table snapshot.\n        def walk_error(error):\n            raise error\n        if is_directory:\n            for current, dirs, files, fd in os.fwalk(name, follow_symlinks=False, onerror=walk_error):\n                if ((mounts is None and os.path.ismount(current)) or\n                        os.fstat(fd).st_dev != before.st_dev):\n                    raise ValueError(mount_error)\n        elif mounts is None and os.path.ismount(name):\n            raise ValueError(mount_error)\n        now = os.stat(name, follow_symlinks=False)\n        if (before.st_dev, before.st_ino) != (now.st_dev, now.st_ino):\n            raise RuntimeError('The selected item changed. Nothing was deleted.')\n        report(state='deleting')\n        deleting = True\n        if is_directory:\n            shutil.rmtree(name)\n        else:\n            os.unlink(name)\n        if os.path.lexists(name):\n            raise RuntimeError('The item still exists or was recreated by another process.')\n        report(state='deleted', path=str(path))\n    except Exception as error:\n        report(state='error', error=str(error), partial=deleting)\n        raise\n    finally:\n        os.fchdir(previous)\n        os.close(previous)\n        if parent is not None:\n            os.close(parent)\n\n\ndef deletion_plan(items, root=Path('/content')):\n    # Validate the entire request before deleting anything. Collapse parent/\n    # child selections so a selected tree is only processed once.\n    if not isinstance(items, list) or not items:\n        raise ValueError('Select at least one file or folder.')\n    unique = {}\n    for item in items:\n        if (not isinstance(item, dict) or not isinstance(item.get('path'), str)\n                or type(item.get('isDirectory')) is not bool):\n            raise ValueError('Invalid deletion selection.')\n        path = str(validate_path(item['path'], root)[0])\n        if path in unique and unique[path]['isDirectory'] != item['isDirectory']:\n            raise ValueError('Conflicting file types in selection.')\n        unique[path] = dict(path=path, isDirectory=item['isDirectory'])\n    directories = {path for path, item in unique.items() if item['isDirectory']}\n    return [item for path, item in unique.items()\n            if not any(str(parent) in directories for parent in Path(path).parents)]\n\n\nclass DeleteCancelled(Exception):\n    pass\n\n\ndef remove_selected(items, root=Path('/content'), report=lambda **data: None, check_cancelled=lambda: None):\n    plan = deletion_plan(items, root)\n    results = []\n    def progress(**data):\n        report(state='deleting', total=len(plan), completed=len(results),\n               current=item['path'], phase=data['state'], results=list(results))\n    for item in plan:\n        last = {}\n        def item_report(**data):\n            last.update(data)\n            progress(**data)\n        try:\n            check_cancelled()\n            remove_item(item['path'], item['isDirectory'], root, item_report)\n            results.append(dict(path=item['path'], deleted=True))\n        except DeleteCancelled as error:\n            if last.get('partial'):\n                results.append(dict(path=item['path'], deleted=False, error=str(error), partial=True))\n            report(state='cancelled', total=len(plan), completed=len(results), results=results)\n            return results\n        except Exception as error:\n            results.append(dict(path=item['path'], deleted=False, error=str(error),\n                                partial=bool(last.get('partial', False))))\n        report(state='deleting', total=len(plan), completed=len(results),\n               current=item['path'], results=list(results))\n    report(state='complete', total=len(plan), completed=len(results), results=results)\n    return results\n\n\ndef main():\n    batch = len(sys.argv) > 1 and sys.argv[1] == '--batch'\n    source, job = sys.argv[2:] if batch else sys.argv[1:]\n    job = Path(job).absolute()\n    state = None\n    def report(**data):\n        nonlocal state\n        state = data['state']\n        temporary = job / 'status.tmp'\n        temporary.write_text(json.dumps(data), encoding='utf-8')\n        os.replace(temporary, job / 'status.json')\n    def check_cancelled():\n        if (job / 'cancel').exists():\n            raise DeleteCancelled('Deletion stopped. Previously removed contents cannot be restored.')\n\n    # The worker is a dedicated process. Keep shutil's fd-safe rmtree and check\n    # its individual filesystem operations, including inside one large folder.\n    def before_delete(event, args):\n        if event in ('os.scandir', 'os.remove', 'os.rmdir'):\n            check_cancelled()\n    sys.addaudithook(before_delete)\n    try:\n        if batch:\n            results = remove_selected(json.loads(Path(source).read_text(encoding='utf-8')), report=report, check_cancelled=check_cancelled)\n            if state == 'cancelled':\n                return 130\n            return 0 if all(item['deleted'] for item in results) else 1\n        remove_folder(source, report=report)\n    except Exception as error:\n        if not (job / 'status.json').exists():\n            report(state='error', error=str(error), partial=False)\n        return 1\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main())\n";
 const detailsSource = "\"\"\"Read folder metadata without reading file contents or following child links.\"\"\"\nimport heapq\nimport json\nimport os\nfrom pathlib import Path\nimport signal\nimport stat\nimport sys\nimport time\n\n\ndef scan_folder(value, report=lambda **data: None, cancelled=lambda: False):\n    source = Path(value)\n    if not source.is_absolute() or source == Path('/') or any(p in ('.', '..') for p in str(value).split('/')):\n        raise ValueError('Choose an absolute folder below the filesystem root.')\n    if source.name.startswith('.colab-folder-zip-'):\n        raise ValueError('Choose your original folder, not an extension job folder.')\n    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n    counts = dict(bytes=0, files=0, folders=0, links=0, special=0, skipped=0, excluded=0)\n    largest, errors, stack = [], [], []\n    started = time.monotonic()\n    last_report = 0\n\n    def check():\n        if cancelled():\n            raise InterruptedError('Folder scan cancelled.')\n\n    def snapshot(state):\n        return dict(state=state, path=str(source), **counts,\n                    largest=[dict(path=name, size=size) for size, name in sorted(largest, key=lambda x: (-x[0], x[1]))],\n                    errors=list(errors), elapsed=round(time.monotonic() - started, 1))\n\n    def tick(force=False):\n        nonlocal last_report\n        check()\n        now = time.monotonic()\n        if force or now - last_report >= 0.4:\n            report(**snapshot('scanning'))\n            last_report = now\n\n    def skipped(name, error):\n        counts['skipped'] += 1\n        if len(errors) < 5:\n            errors.append(dict(path=name, error=str(error)))\n\n    def push(fd, relative):\n        try:\n            iterator = os.scandir(fd)\n        except BaseException:\n            os.close(fd)\n            raise\n        stack.append((fd, iterator, relative))\n\n    try:\n        check()\n        push(os.open(source, flags), '')\n        tick(force=True)\n        while stack:\n            tick()\n            fd, iterator, relative = stack[-1]\n            try:\n                entry = next(iterator)\n            except (StopIteration, OSError) as error:\n                if isinstance(error, OSError):\n                    skipped(relative or '.', error)\n                iterator.close()\n                os.close(fd)\n                stack.pop()\n                continue\n            name = relative + '/' + entry.name if relative else entry.name\n            try:\n                info = entry.stat(follow_symlinks=False)\n                if stat.S_ISDIR(info.st_mode):\n                    if entry.name.startswith('.colab-folder-zip-'):\n                        counts['excluded'] += 1\n                        continue\n                    counts['folders'] += 1\n                    # Descriptor-relative, no-follow opens also reject a child\n                    # swapped for a symlink between stat and traversal.\n                    child = os.open(entry.name, flags, dir_fd=fd)\n                    try:\n                        current = os.fstat(child)\n                        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):\n                            raise OSError('Folder changed during the scan.')\n                    except BaseException:\n                        os.close(child)\n                        raise\n                    push(child, name)\n                elif stat.S_ISREG(info.st_mode):\n                    counts['files'] += 1\n                    counts['bytes'] += info.st_size\n                    item = (info.st_size, name)\n                    if len(largest) < 10:\n                        heapq.heappush(largest, item)\n                    else:\n                        heapq.heappushpop(largest, item)\n                elif stat.S_ISLNK(info.st_mode):\n                    counts['links'] += 1\n                else:\n                    counts['special'] += 1\n            except OSError as error:\n                skipped(name, error)\n        check()\n        result = snapshot('details')\n        report(**result)\n        return result\n    finally:\n        for fd, iterator, _ in reversed(stack):\n            iterator.close()\n            os.close(fd)\n\n\ndef main():\n    source, directory = sys.argv[1:]\n    job = Path(directory)\n    def report(**data):\n        temporary = job / 'status.tmp'\n        temporary.write_text(json.dumps(data), encoding='utf-8')\n        os.replace(temporary, job / 'status.json')\n    def cancel(*args):\n        raise InterruptedError('Folder scan cancelled.')\n    for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):\n        if hasattr(signal, name):\n            signal.signal(getattr(signal, name), cancel)\n    try:\n        try:\n            os.nice(10)\n        except (AttributeError, OSError):\n            pass\n        scan_folder(source, report=report, cancelled=lambda: (job / 'cancel').exists())\n    except BaseException as error:\n        report(state='cancelled' if isinstance(error, InterruptedError) else 'error', error=str(error))\n        return 1\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main())\n";
@@ -192,15 +210,20 @@ function createCancelIcon(){
 
 function createProgress(label,onCancel,cancelOnToolbarHover=true){
   const element=document.createElement('span');element.dataset.cfzProgress='';
+  const hover=':hover:not([data-wait-hover])';
 
   const shadow=element.attachShadow({mode:'open'});
   const style=document.createElement('style');style.textContent=`
     ${cancelIconStyle}
     :host{position:relative;display:inline-flex;width:20px;height:20px;flex:0 0 20px;vertical-align:middle}
+    :host([data-countdown]){width:28px;height:28px;flex-basis:28px;align-self:center}
+    .seconds{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;color:var(--colab-primary-text-color,inherit);font:500 12px/1 "Google Sans",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+    :host([data-countdown]${hover}) .seconds,:host(:focus-within) .seconds{visibility:hidden}
+    :host([data-countdown]${hover}) svg,:host([data-countdown]:focus-within) svg{visibility:hidden}
     button{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:26px;height:26px;display:grid;place-items:center;padding:0;border:0;border-radius:50%;background:transparent;color:var(--colab-primary-text-color,inherit);cursor:pointer;opacity:0;pointer-events:none}
-    :host(:hover) button,:host-context(.file-title-row:hover) button,${cancelOnToolbarHover?':host-context(.file-tree-buttons:hover) button,':''}:host-context([data-cfz-content-shortcut]:hover) button,:host-context(.status-row:hover) button,button:focus-visible{opacity:1;pointer-events:auto}
+    :host(${hover}) button,:host-context(.file-title-row:hover) button,${cancelOnToolbarHover?':host-context(.file-tree-buttons:hover) button,':''}:host-context([data-cfz-content-shortcut]:hover) button,:host-context(.status-row:hover) button,button:focus-visible{opacity:1;pointer-events:auto}
     button:focus-visible{outline:2px solid var(--colab-primary-color,#1a73e8);outline-offset:1px}
-    @media(hover:none){button{opacity:1;pointer-events:auto}}
+    @media(hover:none){:host(:not([data-countdown])) button{opacity:1;pointer-events:auto}:host([data-countdown]) button{pointer-events:auto}}
     button[hidden]{display:none}
     svg{color:var(--colab-primary-color,#1a73e8);display:block;width:100%;height:100%;overflow:visible;transform:rotate(-90deg)}
     circle{fill:none;stroke:currentColor;stroke-width:2;transform-origin:center}
@@ -236,7 +259,18 @@ function createProgress(label,onCancel,cancelOnToolbarHover=true){
     shadow.append(button);
   }
   const arc=svg.lastElementChild;
-  const update=(label,fraction=null,cancellable=true,cancelLabel='Cancel action')=>{
+  let seconds;
+  const update=(label,fraction=null,cancellable=true,cancelLabel='Cancel action',remaining=null)=>{
+    if(remaining!==null){
+      if(!seconds){
+        seconds=document.createElement('span');seconds.className='seconds';
+        seconds.setAttribute('aria-hidden','true');shadow.append(seconds);
+        element.setAttribute('data-countdown','');
+      }
+      if(seconds.textContent!==String(remaining))seconds.textContent=String(remaining);
+    }else if(seconds){
+      seconds.remove();seconds=null;element.removeAttribute('data-countdown');
+    }
     if(onCancel){button.title=cancelLabel;button.setAttribute('aria-label',cancelLabel);}
     button.hidden=!cancellable;
     const known=typeof fraction==='number'&&Number.isFinite(fraction);
@@ -279,8 +313,12 @@ async function readWorkerStatus(job, url) {
   await sleep(750);
   if (job.cancelled) void sendJobCancellation(job);
   job.pollController.signal.throwIfAborted();
-  const response = await request(job.ctx, url + '?t=' + Date.now(), 'GET', undefined, job.pollController.signal);
-  const result = await response.json();
+  // Classic local Jupyter servers expose CORS on Contents but not /files.
+  const local = job.kind === 'outputs' && job.ctx.runtime.kind === 'local';
+  const path = local ? url.replace('/files/', '/api/contents/') + '?content=1&format=text&' : url + '?';
+  const response = await request(job.ctx, path + 't=' + Date.now(), 'GET', undefined, job.pollController.signal);
+  const data = await response.json();
+  const result = local ? JSON.parse(data.content) : data;
   assertRuntime(job.ctx);
   return result;
 }
@@ -339,6 +377,7 @@ function discardStaleJobUI(job){
 
 // Keep a visible indicator when Colab replaces or removes the last affected row.
 function syncProgressFallback(job){
+  if(job.kind==='outputs')return syncRunProgress(job);
   const rows=job.rows||job.groupRows;
   const visible=row=>row.badge?.cfzProgress?.element.getClientRects().length>0;
   const hasRow=rows?[...rows.values()].some(visible):visible(job);
@@ -412,7 +451,7 @@ async function finishRuntimeWork(job){
 // File tools operate only when requested from the sidebar.
 if (document.querySelector('meta[name="colab-folder-zip-version"]')) return;
 const marker=document.createElement('meta');
-marker.name='colab-folder-zip-version';marker.content='0.16.3';document.head.append(marker);
+marker.name='colab-folder-zip-version';marker.content='0.18.5';document.head.append(marker);
 const jobs=new Map();
 let selected=null;
 function context(){
@@ -441,7 +480,8 @@ function setStatus(job,label,detail=label,error=false,progress=null){
       row.finished=job.finished;
       setRowStatus(row,label,detail,error,progress);
     }
-  }else setRowStatus(job,label,detail,error,progress);
+  }else if(job.kind==='outputs')syncProgressFallback(job);
+  else setRowStatus(job,label,detail,error,progress);
 }
 function setRowStatus(job,label,detail,error,progress){
   // Keep feedback with its folder, including after Colab refreshes the file tree.
@@ -719,6 +759,7 @@ const observer=new MutationObserver(records=>{
   addMenuItems(false);
   const filesChanged=selectionMutations(records);
   syncContentShortcut();
+  if(typeof syncRunAllControl==="function")syncRunAllControl();
   // Colab replaces rows during refresh. Restore an active ring even while
   // waiting for a backend request that is not producing progress callbacks.
   for(const job of jobs.values()){
@@ -729,7 +770,7 @@ const observer=new MutationObserver(records=>{
         const {label,detail,error,progress}=job.status;setStatus(job,label,detail,error,progress);
       }
     }
-    else if(!job.finished&&job.status&&!job.badge?.isConnected){
+    else if(job.kind!=='outputs'&&!job.finished&&job.status&&!job.badge?.isConnected){
       const {label,detail,error,progress}=job.status;setStatus(job,label,detail,error,progress);
     }
     syncProgressFallback(job);
@@ -942,9 +983,32 @@ window.addEventListener('message',event=>{
   try{window.postMessage({channel:'colab-extras-preferences-result',id,result:preferencesRequest(args)},location.origin);}
   catch(error){window.postMessage({channel:'colab-extras-preferences-result',id,error:error.message},location.origin);}
 });
-function bridgeDownload(args,timeoutMs=30000){
+class DownloadConfirmationTimeout extends Error {}
+async function bridgeDownload(args,timeoutMs=30000){
+  try{return await sendDownloadRequest(args,timeoutMs);}
+  catch(error){
+    if(!(error instanceof DownloadConfirmationTimeout))throw error;
+    // Chrome may have saved the ZIP even though its acknowledgement was
+    // delayed. Only retry a read. Never dispatch a second download.
+    if(args.action==='download')return sendDownloadRequest({...args,action:'recoverDownload'},45000);
+    if(args.action==='downloadState')return sendDownloadRequest(args,45000);
+    throw error;
+  }
+}
+function sendDownloadRequest(args,timeoutMs){
   return new Promise((resolve,reject)=>{
     const id=crypto.randomUUID();
+    // For shutdown decisions only accept a reply on this request's own port.
+    if(args.expectedBytes!==undefined){
+      const {port1,port2}=new MessageChannel();
+      const timer=setTimeout(()=>{port1.close();reject(new DownloadConfirmationTimeout('Download confirmation timed out.'));},timeoutMs);
+      port1.onmessage=({data})=>{
+        clearTimeout(timer);port1.close();
+        data.error?reject(new Error(data.error)):resolve(data.result);
+      };
+      window.postMessage({channel:'colab-extras-main',id,args},location.origin,[port2]);
+      return;
+    }
     const listener=event=>{
       if(event.source!==window||event.origin!==location.origin||event.data?.channel!=='colab-extras-isolated'||event.data.id!==id)return;
       window.removeEventListener('message',listener);clearTimeout(timer);
@@ -987,6 +1051,7 @@ async function transferArchive(job){
     await managedDownload(job);
     return;
   }
+  if(job.requireConfirmation)throw new Error('Chrome download tracking is required.');
   const files=document.querySelector('colab-file-browser')?.currentTree?.files;
   if(!files?.getFile)throw new Error('ZIP saved, but Colab file download is unavailable. Refresh Colab and try again.');
   const file=await files.getFile(job.result.archive);
@@ -1009,6 +1074,23 @@ async function readZipDownload(job){
     timer=setTimeout(()=>{stalled=true;controller.abort();},30000);
   }
   async function receive(){
+    if(job.requireConfirmation&&job.ctx.runtime.kind==='local'){
+      const path='/api/contents/'+encodePath(job.result.archive)+'?content=1&format=base64';
+      const response=await request(job.ctx,path,'GET',undefined,controller.signal,null);
+      const {format,content}=await response.json();
+      controller.signal.throwIfAborted();
+      if(format!=='base64'||typeof content!=='string'||content.length>job.result.size*1.5+8)
+        throw new Error('Unexpected local ZIP data.');
+      const bytes=atob(content);
+      if(bytes.length!==job.result.size)throw new Error('Incomplete ZIP transfer.');
+      const chunks=[];
+      for(let start=0;start<bytes.length;start+=65536){
+        const block=new Uint8Array(Math.min(bytes.length-start,65536));
+        for(let i=0;i<block.length;i++)block[i]=bytes.charCodeAt(start+i);
+        chunks.push(block);
+      }
+      return new Blob(chunks,{type:'application/zip'});
+    }
     const response=await request(job.ctx,'/files/'+encodePath(job.result.archive),'GET',undefined,controller.signal,null);
     controller.signal.throwIfAborted();
     if(!response.body?.getReader)throw new Error('Colab did not return a ZIP stream.');
@@ -1052,20 +1134,30 @@ async function readZipDownload(job){
 }
 async function managedDownload(job){
   const blob=await readZipDownload(job);
+  if(job.requireConfirmation){
+    const hash=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
+    const hex=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('');
+    if(hex!==job.result.sha256)throw new Error('The downloaded ZIP does not match the runtime copy.');
+  }
   if(job.cancelled)throw new Error('Cancelled.');
   assertRuntime(job.ctx);
   const url=URL.createObjectURL(blob);
   try{
-    const result=await bridgeDownload({action:'download',url,name:job.result.archive.split('/').pop(),operation:job.id});
+    const verification=job.requireConfirmation?{expectedBytes:blob.size}:{};
+    const result=await bridgeDownload({action:'download',url,name:job.result.archive.split('/').pop(),operation:job.id,...verification});
     job.downloadId=result.id;
-    const key={id:result.id,operation:job.id};
+    const key={id:result.id,operation:job.id,...verification};
     let cancelSent=false;
     while(true){
       if(job.downloadUnconfirmed&&cancelSent)break;
       const cancel=job.cancelled&&!cancelSent;
       const status=await bridgeDownload({action:cancel?'cancelJobDownload':'downloadState',...key});
       if(cancel)cancelSent=true;
-      if(status.state==='complete')break;
+      if(status.state==='complete'){
+        if(job.requireConfirmation&&status.verified!==true)throw new Error('The saved ZIP is unconfirmed.');
+        job.downloadConfirmed=status.verified===true;
+        break;
+      }
       if(status.state==='interrupted')throw new Error(status.error||'Chrome interrupted the download.');
       if(status.state!=='in_progress')throw new Error('Chrome could not confirm the download status.');
       await sleep(500);
@@ -1606,5 +1698,451 @@ async function returnToContent(shortcut){
   }
 }
 syncContentShortcut();
+
+// One check watches the current or next batch. Colab owns all execution controls.
+const zipCountdownSeconds=10;
+const runAllLabel='ZIP, download & disconnect';
+const runAllHint='Check before or during a run. '+zipCountdownSeconds+' seconds after the last cell succeeds, ZIP and download files created or changed in /content since the run began. Disconnect only after Chrome confirms the download. Releasing a hosted runtime deletes all its local files and variables.';
+let runControl, outputRun;
+
+function runMessage(label, detail=''){
+  if(!runControl)return;
+  const {caption,note}=runControl;
+  if(caption.textContent!==label)caption.textContent=label;
+  if(note.textContent!==detail)note.textContent=detail;
+  note.hidden=!detail;
+}
+function stopOutputRun(reason){
+  if(runControl)runControl.input.checked=false;
+  if(outputRun){
+    outputRun.stopReason=reason;
+    cancelJob(outputRun.path,outputRun);
+    outputRun.cancelled=true;
+  }
+}
+// Keep the checkbox mounted as the one-shot run state. The indicator takes
+// its exact place, even when Colab closes or rebuilds the Files sidebar.
+function syncRunProgress(job){
+  if(job!==outputRun||job.finished)return;
+  const {input,slot}=runControl;
+  const seconds=job.cancelled||job.finalizing?null:job.countdownSeconds??null;
+  const label=job.cancelled?'Cancelling…':seconds===null?job.phase||job.status?.label||runAllLabel:
+    'Zipping outputs in '+seconds+'s. Click to cancel '+runAllLabel+'.';
+  if(!job.runProgress){
+    job.runProgress=createProgress(label,()=>{
+      if(job===outputRun&&!job.releaseRequested)stopOutputRun('Automation cancelled.');
+    },false);
+    // A pointer left over the checkbox should not immediately cover the
+    // countdown with the X. Reveal it on intentional hover or keyboard focus.
+    const ring=job.runProgress.element;
+    ring.addEventListener('pointermove',()=>ring.removeAttribute('data-wait-hover'));
+    ring.addEventListener('pointerleave',()=>ring.removeAttribute('data-wait-hover'));
+  }
+  const progress=job.runProgress;
+  progress.update(label,seconds===null?null:seconds/zipCountdownSeconds,
+    !job.cancelled&&!job.releaseRequested,'Cancel '+runAllLabel,seconds);
+  progress.element.title=label;
+  if(progress.element.parentNode!==slot){
+    progress.element.toggleAttribute('data-wait-hover',input.matches(':hover'));
+    input.hidden=true;
+    slot.append(progress.element);
+  }
+}
+function restoreRunCheckbox(job){
+  job.runProgress?.element.remove();
+  runControl.input.hidden=false;
+}
+function syncRunAllControl(){
+  const button=document.querySelector('colab-notebook-toolbar-run-button');
+  if(!button||button.nextElementSibling===runControl?.holder)return;
+  if(!runControl){
+    const holder=document.createElement('span'),label=document.createElement('label');
+    const slot=document.createElement('span'),input=document.createElement('input'),note=document.createElement('span');
+    holder.dataset.cfzRunAll='';
+    holder.style.cssText='display:inline-flex;position:relative;align-items:center;margin:0 9px 0 5px;flex-shrink:0;gap:12px;height:32px;padding:0 10px;border-radius:16px';
+    slot.style.cssText='display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:28px';
+    input.type='checkbox';input.autocomplete='off';
+    input.id='cfz-run-outputs';label.htmlFor=input.id;
+    input.setAttribute('aria-label',runAllLabel+' after running cells finish');
+    input.style.cssText='margin:0;accent-color:var(--colab-primary-color,#1a73e8);cursor:pointer;width:16px;height:16px';
+    label.style.cssText='display:inline-flex;align-items:center;height:32px;font:500 14px/20px "Google Sans Text","Google Sans",Noto,sans-serif;color:inherit;cursor:pointer;white-space:nowrap';
+    holder.addEventListener('mouseenter',()=>holder.style.background='color-mix(in srgb,currentColor 8%,transparent)');
+    holder.addEventListener('mouseleave',()=>holder.style.background='');
+    label.title=runAllHint;
+    note.setAttribute('role','status');
+    note.style.cssText='position:absolute;top:100%;left:0;z-index:101;width:300px;max-width:45vw;white-space:normal;overflow-wrap:anywhere;padding:9px 12px;border-radius:8px;box-shadow:0 2px 8px #0003;background:var(--colab-primary-surface-color,#fff);color:var(--colab-primary-text-color,#202124);font:400 13px/18px "Google Sans Text","Google Sans",Noto,sans-serif';
+    note.addEventListener('click',()=>note.hidden=true);
+    slot.append(input);holder.append(slot,label,note);
+    runControl={holder,slot,input,caption:label,note};
+    runMessage(runAllLabel);
+    input.addEventListener('change',event=>{
+      if(!event.isTrusted||!input.checked||outputRun){
+        stopOutputRun('Automatic disconnect cancelled.');
+        runMessage(runAllLabel);
+        return;
+      }
+      void collectAfterRun();
+    });
+  }
+  button.after(runControl.holder);
+}
+function runProblem(message){
+  runControl.input.checked=false;
+  runMessage(runAllLabel,message);
+  const note=runControl.note;
+  setTimeout(()=>{if(!outputRun&&note.textContent===message)note.hidden=true;},14000);
+}
+function checkRunSupport({kernel,runtime}){
+  if(!kernel.isConnected?.()||!kernel.connection||!runtime.sessionId)throw new Error('Connect to a Colab runtime first.');
+  if(runtime.kind==='gce'&&kernel.getEndpoint?.()?.getManagedEndpoint?.()&&typeof kernel.unassignCurrentVm==='function')return;
+  if(runtime.kind==='local'&&kernel.localTunnel?.buildWebSocketUrl&&typeof kernel.disconnect==='function')return;
+  throw new Error('Use a hosted Colab runtime or a compatible local Jupyter runtime.');
+}
+function checkRunSession(job){
+  if(job.cancelled||!runControl.input.checked)throw new Error(job.stopReason||'Automatic disconnect cancelled.');
+  const {kernel,runtime}=job.ctx;
+  if(window.colab?.global?.notebook!==job.notebook||job.notebook.getKernel()!==kernel||
+     kernel.runtime!==runtime||runtime.kind!==job.kindAtStart||runtime.sessionId!==job.session||kernel.connection!==job.connection||
+     !kernel.isConnected()||job.connection.getKernelId()!==job.kernelId||
+     job.connection.getKernelSessionId()!==job.kernelSession||!runControl.holder.isConnected)
+    throw new Error('The notebook or runtime changed.');
+}
+function runBusy(notebook){
+  return notebook.isExecuting()||notebook.busyCellIds.size!==0||
+    notebook.executionQueue.length()!==0||notebook.reconnectQueue.length()!==0||notebook.isAgentExecuting?.();
+}
+function runCells(notebook,withSource=false){
+  return notebook.getCells().filter(cell=>cell.getType()==='code').map(cell=>{
+    const model=cell.getModel(),output=model.outputs.currentOutput;
+    return {cell,source:withSource?model.getText():undefined,output,id:output?.messageId,
+      state:model.outputs.executionState,change:cell.executionStateChangeTime};
+  });
+}
+function successfulCell({cell,output,state,id}){
+  return state==='none'&&typeof id==='string'&&id.length>0&&output?.info?.status==='ok'&&
+    !cell.lastExecutionFailed&&!cell.getModel().outputs.hasError();
+}
+function checkRunCells(job){
+  checkRunSession(job);
+  const cells=runCells(job.notebook,true);
+  if(!job.completed||runBusy(job.notebook)||cells.length!==job.completed.length||
+     cells.some((entry,i)=>{
+       const last=job.completed[i];
+       return ['cell','source','change','output','id','state'].some(k=>entry[k]!==last[k])||
+         (job.members.has(entry.cell)&&!successfulCell(entry));
+     }))throw new Error('Execution or code changed after the run.');
+}
+function idleKernel(job){
+  return !job.ctx.kernel.isBusy()&&['idle','connected'].includes(job.connection.getState());
+}
+// A user may tick halfway through a queue. Follow back-to-back executions
+// in this tab, allowing up to a second between adjacent cells.
+// Imported notebook results have no live execution change time or message ID.
+function includeEarlierCells(job,cells){
+  const finished=cells.filter(c=>c.state==='none'&&c.id&&c.change>0&&c.output?.executionStartTime>0);
+  for(const entry of finished.sort((a,b)=>b.change-a.change)){
+    const start=entry.output.executionStartTime;
+    if(entry.change<job.startedAt-1000)break;
+    if(start>=job.startedAt||entry.change<start)continue;
+    if(!successfulCell(entry))throw new Error('A cell in this run failed or was interrupted.');
+    job.members.set(entry.cell,{source:entry.cell.getModel().getText(),id:entry.id,start});
+    job.startedAt=start;
+  }
+}
+function observeRun(job){
+  const cells=runCells(job.notebook),previous=job.observed;
+  job.observed=new Map(cells.map(entry=>[entry.cell,entry]));
+  for(const cell of job.members.keys())
+    if(!job.observed.has(cell))throw new Error('A participating code cell was removed.');
+  let changed=false,active=false;
+  for(const entry of cells){
+    const {cell,state,output,id,change}=entry,prior=previous?.get(cell);
+    const queued=state==='running'||state==='pending';
+    active ||= queued;
+    // The entire reply for a quick cell may arrive between two observations.
+    // Saved output restored on opening a notebook is never a new execution.
+    const transition=prior ? change!==prior.change||id!==prior.id :
+      previous&&change>=job.armedAt&&output?.executionStartTime>=job.armedAt;
+    let member=job.members.get(cell);
+    if(!queued&&!member&&!(transition&&change>=job.armedAt))continue;
+    const source=member?.source??cell.getModel().getText();
+    if(!member&&!source.trim())continue;
+    if(member?.id&&prior?.state==='none'&&transition&&(queued||id!==member.id)){
+      // Re-running a completed cell during the countdown needs a fresh reply.
+      member.oldId=member.id;
+      member.id=member.start=undefined;
+    }
+    if(!member){
+      // A pending cell can still display the result of its *previous* run.
+      // An already running cell has the message ID we want to follow.
+      member={source,oldId:prior?.id??(state==='pending'?id:undefined)};
+      job.members.set(cell,member);
+      changed=true;
+    }
+    if(transition){
+      changed=true;
+      if(member.source!==cell.getModel().getText())throw new Error('A participating code cell changed.');
+    }
+    if(state==='pending')continue;
+    if(member.id&&id!==member.id)throw new Error('A running cell was restarted or cleared.');
+    if(id&&id!==member.oldId){
+      member.id=id;
+      const start=output.executionStartTime;
+      if(Number.isFinite(start)&&start>0&&start<=Date.now()){
+        member.start=start;
+        job.startedAt=Math.min(job.startedAt??start,start);
+      }
+      if(output.info?.status&&output.info.status!=='ok')
+        throw new Error('A cell failed or was interrupted.');
+    }
+  }
+  if(!previous&&active&&job.startedAt)includeEarlierCells(job,cells);
+  return {changed,active};
+}
+function beginZipCountdown(job){
+  const ids=new Set();
+  let finishedAt=0;
+  for(const [cell,member] of job.members){
+    const entry=job.observed.get(cell);
+    if(member.source!==cell.getModel().getText())throw new Error('A participating code cell changed.');
+    if(!member.id||!member.start||member.id!==entry.id||ids.has(member.id)||!successfulCell(entry))
+      throw new Error('A cell failed, was skipped or did not finish successfully.');
+    ids.add(member.id);
+    if(Number.isFinite(entry.change))finishedAt=Math.max(finishedAt,entry.change);
+  }
+  if(!job.startedAt)throw new Error('Could not confirm when execution started.');
+  if(jobs.size&&!jobs.has(job.path))throw new Error('Another file operation is active.');
+  jobs.set(job.path,job);
+  // Colab records the transition to "none" in wall-clock milliseconds.
+  // Subtract observation latency once, then use a monotonic deadline.
+  const now=Date.now();
+  const elapsed=finishedAt>=job.armedAt&&finishedAt<=now?now-finishedAt:0;
+  job.zipDeadline=performance.now()+zipCountdownSeconds*1000-elapsed;
+  job.completed=runCells(job.notebook,true);
+}
+async function waitForRun(job){
+  const kernel=job.ctx.kernel;
+  let timer,wake,settlingUntil=0;
+  // Colab fires the completion event just before updating the cell and
+  // queue. Read them on the next task. Poll as a fallback for missed events.
+  const onExecution=event=>{
+    // Colab may clear the queue a few tasks after the reply. Recheck
+    // promptly during that transition without polling fast during training.
+    settlingUntil=event.type==='cell_execution_completed'?performance.now()+250:0;
+    if(!wake)return;
+    clearTimeout(timer);
+    timer=setTimeout(wake,0);
+    wake=null;
+  };
+  const events=['cell_execution_completed','kernel_started_execution'];
+  const listen=kernel.addEventListener&&kernel.removeEventListener;
+  try{
+    if(listen)for(const event of events)kernel.addEventListener(event,onExecution);
+    while(true){
+      checkRunSession(job);
+      if(job.permissionError)throw new Error(job.permissionError);
+      const {active,changed}=observeRun(job);
+      let delay=250;
+      if(active||runBusy(job.notebook)){
+        if(performance.now()<settlingUntil)delay=8;
+        if(job.completed){
+          job.completed=null;
+          job.countdownSeconds=null;
+          jobs.delete(job.path);
+          restoreRunCheckbox(job);
+          runMessage(runAllLabel);
+        }
+      }else if(job.members.size){
+        if(!job.completed||changed)beginZipCountdown(job);
+        else checkRunCells(job);
+        const remaining=Math.max(0,job.zipDeadline-performance.now());
+        job.countdownSeconds=Math.ceil(remaining/1000);
+        syncProgressFallback(job);
+        runMessage(runAllLabel);
+        if(!remaining&&idleKernel(job)){
+          job.observed=null;
+          return;
+        }
+        if(remaining)delay=Math.min(delay,remaining%1000||1000);
+      }
+      if(listen)await new Promise(resolve=>{wake=resolve;timer=setTimeout(resolve,delay);});
+      else await sleep(delay);
+    }
+  }finally{
+    if(listen){
+      clearTimeout(timer);
+      for(const event of events)kernel.removeEventListener(event,onExecution);
+    }
+  }
+}
+
+async function prepareOutputDirectory(job){
+  const {ctx,dir}=job;
+  const path='/api/contents/'+encodePath(dir);
+  const refresh=()=>{
+    checkRunCells(job);
+    if(!idleKernel(job))throw new Error('The runtime is busy.');
+    // The checkbox may have been armed hours before the first file request.
+    ctx.xhr=ctx.kernel.getKernelXhr();
+  };
+  refresh();
+  try{
+    await request(ctx,path,'PUT',{type:'directory'});
+  }catch(error){
+    if(error.name!=='TimeoutError'&&!/timed out/i.test(error.message))throw error;
+    refresh();
+    // A timed-out PUT may already have succeeded. Check the original random
+    // staging path, and retry creation once only if Colab reports it missing.
+    const listing=await request(ctx,path+'?content=1').catch(error=>{
+      if(error.status!==404)throw error;
+      return null;
+    });
+    if(listing){
+      const data=await listing.json();
+      if(data.type!=='directory'||!Array.isArray(data.content)||data.content.length)
+        throw new Error('Cannot confirm the temporary output folder.');
+    }else{
+      refresh();
+      await request(ctx,path,'PUT',{type:'directory'});
+    }
+  }
+  job.created=true;
+  checkRunCells(job);
+}
+async function outputWorker(job,mode,expected){
+  const {ctx,dir}=job;
+  checkRunCells(job);
+  if(!job.created){
+    await prepareOutputDirectory(job);
+  }else{
+    // Do not mistake a previous phase's successful status for a fresh result.
+    await request(ctx,'/api/contents/'+encodePath(dir+'/status.json'),'DELETE');
+  }
+  await stageFile(job,'archive.py',archiveSource);
+  // Anchor the selection to the runtime's clock, even if the user's clock
+  // differs. Include files written before the checkbox was ticked.
+  if(mode==='outputs'){
+    const elapsed=Math.ceil(Date.now()-job.startedAt);
+    if(!Number.isSafeInteger(elapsed)||elapsed<0)throw new Error('Invalid execution time.');
+    expected=String(elapsed);
+  }
+  job.terminal=await openTerminal(ctx,true);
+  try{
+    checkRunCells(job);
+    const path=ctx.runtime.kind==='local'?dir.slice(1):dir;
+    job.started=true;job.settled=false;
+    job.terminal.send(`python3 -I -B ${quote(path+'/archive.py')} --${mode} ${quote(path)} ${quote(expected||'')}\n`);
+    let lastUpdate=performance.now(),elapsed;
+    for await(const result of archiveJobStatuses(job)){
+      if(['scanning','compressing','saving'].includes(result.state)){
+        if(result.elapsed!==elapsed){elapsed=result.elapsed;lastUpdate=performance.now();}
+        if(!job.cancelled&&performance.now()-lastUpdate>90000)
+          stopOutputRun('No output worker progress for 90 seconds. Check the runtime.');
+        continue;
+      }
+      job.settled=true;
+      if(result.state==='error'||result.state==='cancelled')throw new Error(result.error||'Output collection stopped.');
+      if(result.state!==({outputs:'ready',verify:'verified'})[mode]||
+         !/^[a-f0-9]{64}$/.test(result.fingerprint)||(mode==='verify'&&result.fingerprint!==expected))
+        throw new Error('Unconfirmed output inventory.');
+      return result;
+    }
+    throw new Error('Output collection did not finish.');
+  }finally{
+    await job.terminal.close();
+    job.terminal=null;
+  }
+}
+async function disconnectAfterDownload(job){
+  if(!job.downloadConfirmed||!Number.isInteger(job.downloadId))throw new Error('Chrome did not confirm the ZIP.');
+  checkRunCells(job);
+  job.phase='Checking ZIP…';
+  syncProgressFallback(job);
+  runMessage(job.phase);
+  await outputWorker(job,'verify',job.result.fingerprint);
+  const warning=await finishRuntimeWork(job);
+  job.cleaned=true;
+  if(warning)throw new Error(warning);
+  const status=await bridgeDownload({action:'downloadState',operation:job.id,id:job.downloadId,expectedBytes:job.result.size});
+  if(status?.state!=='complete'||status.verified!==true)throw new Error('Chrome could not reconfirm the ZIP.');
+  // No asynchronous gap between the last session and cell checks and release.
+  checkRunCells(job);
+  checkRunSupport(job.ctx);
+  if(!idleKernel(job))throw new Error('The runtime is busy.');
+  const {kernel,runtime}=job.ctx;
+  job.releaseRequested=true;
+  runControl.input.disabled=true;
+  job.phase='Disconnecting…';
+  runMessage(job.phase);
+  syncProgressFallback(job);
+  if(runtime.kind==='gce')await kernel.unassignCurrentVm({skipConfirm:true});
+  else kernel.disconnect(true);
+}
+async function collectAfterRun(){
+  let job,problem='';
+  try{
+    const ctx=context(),notebook=window.colab.global.notebook,connection=ctx.kernel.connection;
+    checkRunSupport(ctx);
+    const id=crypto.randomUUID(),dir='/content/.colab-folder-zip-'+id;
+    job={id,dir,path:dir,kind:'outputs',ctx,notebook,members:new Map(),armedAt:Date.now(),
+      connection,session:ctx.runtime.sessionId,kindAtStart:ctx.runtime.kind,
+      kernelId:connection.getKernelId(),kernelSession:connection.getKernelSessionId(),requireConfirmation:true};
+    outputRun=job;
+    runMessage(runAllLabel,runAllHint+' Uncheck to cancel.');
+    setTimeout(()=>{if(outputRun===job)runControl.note.hidden=true;},6000);
+    // Start watching synchronously, including while Chrome starts the worker.
+    const permission=bridgeDownload({action:'permission'},15000).then(
+      result=>result.granted===true?'':'Choose “Enable optional download tracking” in the Colab Extras popup first.',
+      ()=>'Chrome did not respond to the download check. Try again.'
+    ).then(problem=>job.permissionError=problem);
+    await waitForRun(job);
+    if(await permission)throw new Error(job.permissionError);
+    job.downloadPermission=true;
+    checkRunCells(job);
+    if(!idleKernel(job))throw new Error('The runtime is busy.');
+    job.phase='Zipping outputs…';
+    runMessage(job.phase);
+    syncProgressFallback(job);
+    // Briefly show zero while the first request starts. A slow runtime
+    // must not hold the countdown at zero for the duration of the request.
+    setTimeout(()=>{
+      if(!job.finished&&job.countdownSeconds===0){
+        job.countdownSeconds=null;
+        syncProgressFallback(job);
+      }
+    },200);
+    const result=await outputWorker(job,'outputs');
+    validateArchive(result,'/content/outputs');
+    if(!Number.isSafeInteger(result.files)||result.files<1||result.size<1||!/^[a-f0-9]{64}$/.test(result.sha256))
+      throw new Error('The output ZIP could not be verified.');
+    job.result=result;
+    checkRunCells(job);
+    if(result.size>zipDownloadLimit)throw new Error('ZIP exceeds the '+formatBytes(zipDownloadLimit)+' download limit.');
+    job.phase=null;
+    runMessage('Downloading…');
+    await downloadArchive(job);
+    await disconnectAfterDownload(job);
+  }catch(error){
+    problem=job?.stopReason||error.message||'Automatic disconnect stopped.';
+    if(job?.result&&!job.downloadConfirmed)problem+=' Check '+job.result.archive+'.';
+  }finally{
+    if(job){
+      if(job.created&&!job.cleaned)await finishRuntimeWork(job).catch(()=>{});
+      jobs.delete(job.path);
+      job.finished=true;
+      restoreRunCheckbox(job);
+      addMenuItems();
+    }
+    outputRun=null;
+    runControl.input.disabled=false;
+    runControl.input.checked=false;
+    if(problem&&job?.releaseRequested)runProblem('ZIP downloaded. Check the runtime connection. '+problem);
+    else if(problem)runProblem(problem+' No automatic disconnect.');
+    else runMessage(runAllLabel);
+  }
+}
+
+window.addEventListener('pagehide',()=>stopOutputRun('The notebook was closed.'));
+syncRunAllControl();
 
 })();
